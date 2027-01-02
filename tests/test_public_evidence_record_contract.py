@@ -111,13 +111,9 @@ def test_tin_only_group_is_preserved_without_fabricating_an_npi() -> None:
 
 
 @pytest.mark.parametrize(("source_kind", "relationship"), NAME_CASES)
-def test_valid_separate_tax_identity_name_matrix(
-    source_kind: str, relationship: str
-) -> None:
+def test_valid_separate_tax_identity_name_matrix(source_kind: str, relationship: str) -> None:
     source = source_release(source_kind)
-    normalized = record.build_public_evidence_record(
-        source, name_input(source, relationship)
-    )
+    normalized = record.build_public_evidence_record(source, name_input(source, relationship))
 
     assert normalized.record_type == "tax_identity_name"
     assert normalized.evidence.relationship_class == relationship
@@ -144,22 +140,14 @@ def test_business_name_is_excluded_from_tax_identity_derivation() -> None:
         ),
     )
 
-    assert first.evidence.tax_identity.tax_identity_ref == (
-        second.evidence.tax_identity.tax_identity_ref
-    )
+    assert first.evidence.tax_identity.tax_identity_ref == (second.evidence.tax_identity.tax_identity_ref)
     assert first.evidence_ref != second.evidence_ref
-    assert first.evidence.normalized_name_sha256 != (
-        second.evidence.normalized_name_sha256
-    )
+    assert first.evidence.normalized_name_sha256 != (second.evidence.normalized_name_sha256)
 
 
-@pytest.mark.parametrize(
-    "npi_entity_type", ("individual_type_1", "organization_type_2")
-)
+@pytest.mark.parametrize("npi_entity_type", ("individual_type_1", "organization_type_2"))
 @pytest.mark.parametrize("enumeration_state", ("active", "deactivated"))
-def test_nppes_enumeration_keeps_type_and_status_separate(
-    npi_entity_type: str, enumeration_state: str
-) -> None:
+def test_nppes_enumeration_keeps_type_and_status_separate(npi_entity_type: str, enumeration_state: str) -> None:
     source = source_release("nppes_entity_address")
     normalized = record.build_public_evidence_record(
         source,
@@ -178,9 +166,7 @@ def test_nppes_enumeration_keeps_type_and_status_separate(
 @pytest.mark.parametrize(("source_kind", "relationship"), ADDRESS_CASES)
 def test_valid_entity_address_matrix(source_kind: str, relationship: str) -> None:
     source = source_release(source_kind)
-    normalized = record.build_public_evidence_record(
-        source, address_input(source, relationship)
-    )
+    normalized = record.build_public_evidence_record(source, address_input(source, relationship))
 
     assert normalized.record_type == "entity_address"
     assert normalized.evidence.relationship_class == relationship
@@ -193,9 +179,7 @@ def test_valid_entity_address_matrix(source_kind: str, relationship: str) -> Non
 
 def test_hpt_address_attaches_to_source_entity_not_tax_identity() -> None:
     source = source_release("public_hpt")
-    normalized = record.build_public_evidence_record(
-        source, address_input(source, "hpt_entity_location_candidate")
-    )
+    normalized = record.build_public_evidence_record(source, address_input(source, "hpt_entity_location_candidate"))
 
     assert normalized.evidence.source_entity is not None
     assert normalized.evidence.subject_npi is None
@@ -235,9 +219,7 @@ def test_source_record_order_and_mapping_order_do_not_change_identity() -> None:
     first_input = network_input(source)
     first = record.build_public_evidence_record(source, first_input)
     reordered_field_map = dict(reversed(tuple(first_input.items())))
-    reordered_field_map["source_records"] = tuple(
-        reversed(first_input["source_records"])
-    )
+    reordered_field_map["source_records"] = tuple(reversed(first_input["source_records"]))
     second = record.build_public_evidence_record(source, reordered_field_map)
 
     assert first == second
@@ -253,9 +235,7 @@ def test_distinct_source_occurrences_remain_distinct_records() -> None:
         membership_state="members_present",
     )
     second_input = copy(first_input)
-    second_input["source_records"] = (
-        source_record(source, "tic_provider_group_occurrence", seed="3"),
-    )
+    second_input["source_records"] = (source_record(source, "tic_provider_group_occurrence", seed="3"),)
 
     first = record.build_public_evidence_record(source, first_input)
     second = record.build_public_evidence_record(source, second_input)
@@ -295,16 +275,12 @@ def test_temporal_scope_is_contained_by_source_release() -> None:
         record.build_public_evidence_record(source, raw)
 
     raw = enumeration_input(source)
-    raw["effective_interval"] = release.CanonicalUtcInterval(
-        "2026-06-30T23:59:59Z", None
-    )
+    raw["effective_interval"] = release.CanonicalUtcInterval("2026-06-30T23:59:59Z", None)
     with pytest.raises(primitive.PublicEvidenceRecordError):
         record.build_public_evidence_record(source, raw)
 
     raw = enumeration_input(source, enumeration_state="deactivated")
-    raw["effective_interval"] = release.CanonicalUtcInterval(
-        "2026-07-01T00:00:00Z", None
-    )
+    raw["effective_interval"] = release.CanonicalUtcInterval("2026-07-01T00:00:00Z", None)
     with pytest.raises(primitive.PublicEvidenceRecordError):
         record.build_public_evidence_record(source, raw)
 
@@ -348,9 +324,7 @@ def test_every_descriptor_representation_is_redacted() -> None:
     nppes = source_release("nppes_entity_address")
     enumeration = record.build_public_evidence_record(nppes, enumeration_input(nppes))
     hpt = source_release("public_hpt")
-    address = record.build_public_evidence_record(
-        hpt, address_input(hpt, "hpt_entity_location_candidate")
-    )
+    address = record.build_public_evidence_record(hpt, address_input(hpt, "hpt_entity_location_candidate"))
     fhir = source_release("public_provider_directory_fhir")
     network = record.build_public_evidence_record(fhir, network_input(fhir))
     rendered = " ".join(
@@ -389,28 +363,17 @@ def test_frozen_cross_adapter_record_identity_vectors() -> None:
                 membership_state="members_present",
             ),
         ),
-        "name": record.build_public_evidence_record(
-            tic, name_input(tic, "tic_source_reported_business_name")
-        ),
-        "enumeration": record.build_public_evidence_record(
-            nppes, enumeration_input(nppes)
-        ),
-        "address": record.build_public_evidence_record(
-            nppes, address_input(nppes, "nppes_npi_practice_location")
-        ),
+        "name": record.build_public_evidence_record(tic, name_input(tic, "tic_source_reported_business_name")),
+        "enumeration": record.build_public_evidence_record(nppes, enumeration_input(nppes)),
+        "address": record.build_public_evidence_record(nppes, address_input(nppes, "nppes_npi_practice_location")),
         "network": record.build_public_evidence_record(fhir, network_input(fhir)),
     }
     expected_by_name = {
         "relationship": "peev1_ny9gGNNxLe-ckkMt-hkeHgYfqvJONypUS7rqq8jv6gA",
-        "name": "peev1_eJ_nv4iELWMqDK_umCoGElm_61VBO86nCdDfWL6eVl8",
+        "name": "peev1_jXarbBH1UjGtYRQP1tUjuHNkWVDZW4E3CCbU4-JOMTo",
         "enumeration": "peev1_Mj5oeZlNfveFjKpat1G0-VLMfnf47wSFEK50O9zpxJs",
         "address": "peev1_YU0M9gA2cJucWKoP5m0kT9HagdLFX7w1gxfNsxJWrOc",
         "network": "peev1_U33OmMUA2SqVtJhwv2d_PTkAwtAS6dvzaYep4YwlERM",
     }
-    assert {
-        name: evidence_record.evidence_ref
-        for name, evidence_record in case_by_name.items()
-    } == expected_by_name
-    assert opaque_tax_identity().tax_identity_ref == (
-        "petax1_CgB-kPEidKeYTZEcvud0I0tsZiR0EjRTsIGmZwrtaSY"
-    )
+    assert {name: evidence_record.evidence_ref for name, evidence_record in case_by_name.items()} == expected_by_name
+    assert opaque_tax_identity().tax_identity_ref == ("petax1_CgB-kPEidKeYTZEcvud0I0tsZiR0EjRTsIGmZwrtaSY")

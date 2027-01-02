@@ -133,7 +133,7 @@ def _assert_smoke_job(workflow, workflow_text) -> None:
     assert not job.get("continue-on-error")
     managed_python = next(step for step in job["steps"] if step.get("name") == "Install uv-managed Python")
     assert set(managed_python) == {"name", "run"}
-    assert "uv --no-config venv --managed-python --python 3.14.7" in managed_python["run"]
+    assert "uv --no-config venv --managed-python --python 3.15.3" in managed_python["run"]
     assert '"$RUNNER_TEMP/uv-python.XXXXXX"' in managed_python["run"]
     assert '"$GITHUB_PATH"' in managed_python["run"]
     assert '"$GITHUB_ENV"' in managed_python["run"]
@@ -153,13 +153,13 @@ def _assert_smoke_job(workflow, workflow_text) -> None:
 
     setup = next(step for step in job["steps"] if step.get("name") == "Install uv-managed Python")
     assert "uv --no-config venv" in setup["run"]
-    assert "--managed-python --python 3.14.7" in setup["run"]
+    assert "--managed-python --python 3.15.3" in setup["run"]
     assert "UV_PYTHON_PREFERENCE=only-managed" in setup["run"]
     assert job["steps"].index(bootstrap) < job["steps"].index(setup)
     assert not any(step.get("uses", "").startswith("actions/setup-python@") for step in job["steps"])
     commands = "\n".join(step.get("run", "") for step in job["steps"])
     assert "scripts/ci/public_hygiene.py" in commands
-    assert "uv venv --python 3.14.7 --no-python-downloads .venv" in commands
+    assert "uv venv --python 3.15.3 --no-python-downloads .venv" in commands
     assert "uv pip install --python .venv/bin/python" in commands
     assert ".venv/bin/python -m pytest -q" in commands
     assert "python -m pip install" not in "\n".join(step.get("run", "") for step in job["steps"])

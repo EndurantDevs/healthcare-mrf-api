@@ -2,8 +2,8 @@
 
 import asyncio
 import io
-from pathlib import Path
 import struct
+from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -13,12 +13,12 @@ from process.ptg_parts.ptg2_v4_graph_compiler import (
     compile_provider_graph_v4_rust,
 )
 from tests.test_ptg2_v4_graph_compiler import (
-    _HeartbeatProcess,
-    _PendingCompilerProcess,
-    _PendingNpiScopeProcess,
     _binary,
     _compiler_inputs,
     _fixture,
+    _HeartbeatProcess,
+    _PendingCompilerProcess,
+    _PendingNpiScopeProcess,
     _progress_event,
 )
 
@@ -26,10 +26,7 @@ from tests.test_ptg2_v4_graph_compiler import (
 def test_scope_prepass_batches_owner_rows_and_preserves_validation() -> None:
     owner_count = 4_097
     owners = b"".join(
-        bytes(8)
-        + (1_000_000_000 + index).to_bytes(8, "big")
-        + index.to_bytes(8, "little")
-        + (1).to_bytes(4, "little")
+        bytes(8) + (1_000_000_000 + index).to_bytes(8, "big") + index.to_bytes(8, "little") + (1).to_bytes(4, "little")
         for index in range(owner_count)
     )
     scope = io.BytesIO()
@@ -39,10 +36,11 @@ def test_scope_prepass_batches_owner_rows_and_preserves_validation() -> None:
         owner_count=owner_count,
         member_count=owner_count,
     )
-    expected = compiler._PG_COPY_HEADER + b"".join(
-        struct.pack(">hIq", 1, 8, 1_000_000_000 + index)
-        for index in range(owner_count)
-    ) + struct.pack(">h", -1)
+    expected = (
+        compiler._PG_COPY_HEADER
+        + b"".join(struct.pack(">hIq", 1, 8, 1_000_000_000 + index) for index in range(owner_count))
+        + struct.pack(">h", -1)
+    )
     assert scope.getvalue() == expected
 
     with pytest.raises(RuntimeError, match="index is truncated"):
@@ -70,9 +68,7 @@ async def test_scope_prepass_refuses_reciprocal_replacement_at_open(
 ) -> None:
     artifacts, _provider_map = _fixture(tmp_path)
     reciprocal_path = next(
-        Path(str(artifact["path"]))
-        for artifact in artifacts
-        if artifact["name"] == "provider_npi_group"
+        Path(str(artifact["path"])) for artifact in artifacts if artifact["name"] == "provider_npi_group"
     )
     replacement_path = tmp_path / "replacement-reciprocal.bin"
     replacement_path.write_bytes(reciprocal_path.read_bytes())
@@ -120,9 +116,7 @@ async def test_scope_prepass_emits_authenticated_start_and_completion(
     )
 
     assert [event["stage_pct"] for event in progress_events] == [0.0, 100.0]
-    assert {event["stage_id"] for event in progress_events} == {
-        "ptg2_v4_provider_graph_npi_scope"
-    }
+    assert {event["stage_id"] for event in progress_events} == {"ptg2_v4_provider_graph_npi_scope"}
     assert progress_events[-1]["done"] == preparation.manifest["row_count"]
     assert progress_events[-1]["total"] == preparation.manifest["row_count"]
     preparation.cleanup()
@@ -238,10 +232,7 @@ async def test_progress_consumer_accepts_monotonic_events_and_logs_malformed_lin
         input_factor_owners=78,
     )
 
-    assert [
-        progress_by_field["compiler_progress_seq"]
-        for progress_by_field in observed_events
-    ] == [1, 2, 3]
+    assert [progress_by_field["compiler_progress_seq"] for progress_by_field in observed_events] == [1, 2, 3]
     assert observed_events[-1]["pct"] == 95.0
     assert observed_events[-1]["compiler_terminal"] is True
     assert state.terminal is True
@@ -320,9 +311,7 @@ async def test_wrapper_heartbeat_reports_current_compiler_progress(
         factor_edge_count=factor_edge_count,
     )
 
-    monkeypatch.setattr(
-        compiler.asyncio, "create_subprocess_exec", fake_process.create_subprocess
-    )
+    monkeypatch.setattr(compiler.asyncio, "create_subprocess_exec", fake_process.create_subprocess)
     monkeypatch.setattr(
         compiler,
         "_emit_compile_progress",
@@ -440,9 +429,12 @@ async def test_wrapper_failed_child_contract_cleans_owned_output(tmp_path, monke
     }[failure]
     with pytest.raises((RuntimeError, OSError), match=expected_message):
         await compile_provider_graph_v4_rust(
-            graph_artifact_entries=artifacts, provider_set_key_map_path=provider_map,
-            npi_scope=npi_scope, inferred_taxonomy=inferred_taxonomy,
-            output_directory=output, binary_path=binary,
+            graph_artifact_entries=artifacts,
+            provider_set_key_map_path=provider_map,
+            npi_scope=npi_scope,
+            inferred_taxonomy=inferred_taxonomy,
+            output_directory=output,
+            binary_path=binary,
         )
     assert terminated.await_count == int(failure != "terminal")
     assert not output.exists()
@@ -471,13 +463,13 @@ def test_reciprocal_descriptor_authentication_rejects_path_changes(tmp_path, fai
 
 def test_scratch_owner_fsync_failure_removes_only_new_output(tmp_path, monkeypatch):
     output = tmp_path / "compiled"
-    sentinel = tmp_path / "unrelated"
-    sentinel.write_bytes(b"preserve")
+    sentinel_marker = tmp_path / "unrelated"
+    sentinel_marker.write_bytes(b"preserve")
     monkeypatch.setattr(compiler.os, "fsync", Mock(side_effect=OSError("synthetic fsync failure")))
     with pytest.raises(OSError, match="synthetic fsync failure"):
         compiler._create_compiler_output(output)
     assert not output.exists()
-    assert sentinel.read_bytes() == b"preserve"
+    assert sentinel_marker.read_bytes() == b"preserve"
 
 
 @pytest.mark.asyncio
@@ -542,9 +534,9 @@ def test_binary_copy_iterator_preserves_nullable_and_empty_fields(tmp_path):
     path = tmp_path / "canonical.copy"
     record = struct.pack(">hi", 3, 8) + struct.pack(">qii", 7, -1, 0)
     path.write_bytes(compiler._PG_COPY_HEADER + record + struct.pack(">h", -1))
-    assert list(compiler._iter_pg_binary_rows(
-        path, expected_field_count=3, nullable_field_indices=frozenset({1})
-    )) == [(struct.pack(">q", 7), None, b"")]
+    assert list(compiler._iter_pg_binary_rows(path, expected_field_count=3, nullable_field_indices=frozenset({1}))) == [
+        (struct.pack(">q", 7), None, b"")
+    ]
     with pytest.raises(RuntimeError, match="invalid NULL COPY field"):
         list(compiler._iter_pg_binary_rows(path, expected_field_count=3))
 
@@ -559,9 +551,7 @@ def test_binary_copy_iterator_preserves_nullable_and_empty_fields(tmp_path):
         ("file", "not a safe directory"),
     ],
 )
-async def test_compiler_rejects_unsafe_launch_paths_without_touching_files(
-    tmp_path, monkeypatch, failure, message
-):
+async def test_compiler_rejects_unsafe_launch_paths_without_touching_files(tmp_path, monkeypatch, failure, message):
     """Trust checks precede subprocess creation and any scratch replacement."""
     binary = tmp_path / "compiler"
     binary.write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
@@ -582,8 +572,12 @@ async def test_compiler_rejects_unsafe_launch_paths_without_touching_files(
     monkeypatch.setattr(compiler.asyncio, "create_subprocess_exec", start)
     with pytest.raises(RuntimeError, match=message):
         await compile_provider_graph_v4_rust(
-            graph_artifact_entries=(), provider_set_key_map_path=tmp_path / "map",
-            npi_scope=None, inferred_taxonomy={}, output_directory=output, binary_path=binary,
+            graph_artifact_entries=(),
+            provider_set_key_map_path=tmp_path / "map",
+            npi_scope=None,
+            inferred_taxonomy={},
+            output_directory=output,
+            binary_path=binary,
         )
     start.assert_not_awaited()
     assert {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()} == contents_by_path

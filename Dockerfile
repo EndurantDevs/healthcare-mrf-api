@@ -1,6 +1,6 @@
 FROM ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f AS uv-bin
 
-FROM docker.io/library/rust:1.98.1-slim-trixie@sha256:ce84a5edd80c5f91e05c5533b1e53eb1da54028f33734dc06aa6b49fa190462d AS ptg2-scanner-builder
+FROM docker.io/library/rust:1.101.0-slim-trixie@sha256:80ef3a39857119e38e07dec5b547e64e0834a0454a94786fd3b4addf82d18f97 AS ptg2-scanner-builder
 
 COPY --from=uv-bin /uv /usr/local/bin/uv
 
@@ -10,7 +10,7 @@ ARG PTG2_SCANNER_RUSTFLAGS_AMD64="-C target-cpu=x86-64-v3"
 WORKDIR /build
 COPY requirements.txt requirements-runtime.in requirements-runtime.lock requirements-build.txt requirements-build.lock /build/
 COPY scripts/python_locks.py /build/scripts/python_locks.py
-RUN uv venv --python 3.14.7 /build/venv \
+RUN uv venv --python 3.15.3 /build/venv \
     && /build/venv/bin/python /build/scripts/python_locks.py check --root /build \
     && uv pip install \
         --python /build/venv/bin/python \
@@ -36,29 +36,27 @@ RUN mkdir -p /build/support/ptg2_scanner/src \
     else \
         /build/venv/bin/python -m maturin build --release --locked --features python-extension --out /tmp/dummy-wheels; \
     fi \
+    && cargo clean --release -p ptg2_scanner --manifest-path /build/support/ptg2_scanner/Cargo.toml \
     && rm -rf \
         /build/support/ptg2_scanner/src \
-        /tmp/dummy-wheels \
-        /build/support/ptg2_scanner/target/release/.fingerprint/ptg2_scanner-* \
-        /build/support/ptg2_scanner/target/release/deps/*ptg2_scanner* \
-        /build/support/ptg2_scanner/target/release/deps/*ptg2_address_canon*
+        /tmp/dummy-wheels
 COPY support/ptg2_scanner/ /build/support/ptg2_scanner/
 COPY process/ext/address_pub28.py /build/process/ext/address_pub28.py
 COPY process/ext/address_format_constants.py /build/process/ext/address_format_constants.py
 COPY specs/uhc_provider_file_census_v1.json /build/specs/uhc_provider_file_census_v1.json
 RUN if [ "${TARGETARCH:-amd64}" = "amd64" ]; then \
-        RUSTFLAGS="${PTG2_SCANNER_RUSTFLAGS_AMD64}" cargo build --release --bins --manifest-path /build/support/ptg2_scanner/Cargo.toml; \
+        RUSTFLAGS="${PTG2_SCANNER_RUSTFLAGS_AMD64}" cargo build --release --bins --locked --manifest-path /build/support/ptg2_scanner/Cargo.toml; \
     else \
-        cargo build --release --bins --manifest-path /build/support/ptg2_scanner/Cargo.toml; \
+        cargo build --release --bins --locked --manifest-path /build/support/ptg2_scanner/Cargo.toml; \
     fi
 RUN cd /build/support/ptg2_scanner \
     && if [ "${TARGETARCH:-amd64}" = "amd64" ]; then \
-        RUSTFLAGS="${PTG2_SCANNER_RUSTFLAGS_AMD64}" /build/venv/bin/python -m maturin build --release --features python-extension --out /build/wheels; \
+        RUSTFLAGS="${PTG2_SCANNER_RUSTFLAGS_AMD64}" /build/venv/bin/python -m maturin build --release --locked --features python-extension --out /build/wheels; \
     else \
-        /build/venv/bin/python -m maturin build --release --features python-extension --out /build/wheels; \
+        /build/venv/bin/python -m maturin build --release --locked --features python-extension --out /build/wheels; \
     fi
 
-FROM docker.io/library/python:3.14.7-slim-trixie@sha256:cad9a2c871761c413caa6fdd6441c783451e740a48aaeba60ae62a8b53525ef6
+FROM docker.io/library/python:3.15.3-slim-trixie@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a
 
 COPY --from=uv-bin /uv /usr/local/bin/uv
 

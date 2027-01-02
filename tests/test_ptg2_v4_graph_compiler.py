@@ -1,24 +1,21 @@
 import asyncio
-from copy import deepcopy
 import io
 import json
+from copy import deepcopy
 from pathlib import Path
 from unittest import mock
 
 import pytest
 
+from process.ptg_parts import ptg2_shared_snapshot_publish, ptg2_v4_snapshot_maps
 from process.ptg_parts import ptg2_v4_graph_compiler as compiler
-from process.ptg_parts import ptg2_shared_snapshot_publish
-from process.ptg_parts import ptg2_v4_snapshot_maps
 from process.ptg_parts.ptg2_v4_graph_compiler import (
     V4GraphResourceAdmissionError,
     compile_provider_graph_v4_rust,
 )
-from tests.ptg2_v4_graph_compiler_test_support import (
-    compiler_inputs as _compiler_inputs,
-    compiler_fixture as _fixture,
-    scanner_binary as _binary,
-)
+from tests.ptg2_v4_graph_compiler_test_support import compiler_fixture as _fixture
+from tests.ptg2_v4_graph_compiler_test_support import compiler_inputs as _compiler_inputs
+from tests.ptg2_v4_graph_compiler_test_support import scanner_binary as _binary
 
 
 def test_scanner_binary_reuses_prebuilt(monkeypatch, tmp_path: Path) -> None:
@@ -31,9 +28,7 @@ def test_scanner_binary_reuses_prebuilt(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.delenv("PREPUSH_RUST_BINARIES", raising=False)
     monkeypatch.delenv("CI_RUST_BINARIES", raising=False)
 
-    with mock.patch(
-        "tests.ptg2_v4_graph_compiler_test_support.subprocess.run"
-    ) as build:
+    with mock.patch("tests.ptg2_v4_graph_compiler_test_support.subprocess.run") as build:
         assert _binary() == candidate
         assert build.call_count == 1
         for variable in ("PREPUSH_RUST_BINARIES", "CI_RUST_BINARIES"):
@@ -112,11 +107,7 @@ class _HeartbeatProcess:
             self.finished.set()
 
     def active_heartbeat(self) -> dict[str, object]:
-        return next(
-            event
-            for event in self.observed_events
-            if str(event.get("message", "")).endswith("; active")
-        )
+        return next(event for event in self.observed_events if str(event.get("message", "")).endswith("; active"))
 
 
 class _PendingNpiScopeProcess:
@@ -244,27 +235,14 @@ async def test_wrapper_discards_mismatched_checkpoint_and_rebuilds(
     )
     map_summary = ptg2_v4_snapshot_maps.summarize_v4_snapshot_map_packs(
         ptg2_v4_snapshot_maps.iter_v4_snapshot_map_packs(
-            ptg2_shared_snapshot_publish._iter_v4_block_references(
-                first.reference_manifest_path
-            )
+            ptg2_shared_snapshot_publish._iter_v4_block_references(first.reference_manifest_path)
         )
     )
     selected_prefix = first.selected_layout
-    assert (
-        first.summary[f"{selected_prefix}_map_payload_encoded_bytes"]
-        == map_summary.stored_map_byte_count
-    )
-    assert (
-        first.summary[f"{selected_prefix}_map_coordinate_count"]
-        == map_summary.coordinate_count
-    )
-    assert (
-        first.summary[f"{selected_prefix}_map_pack_count"] == map_summary.map_pack_count
-    )
-    assert (
-        first.summary[f"{selected_prefix}_map_object_kind_count"]
-        == map_summary.object_kind_count
-    )
+    assert first.summary[f"{selected_prefix}_map_payload_encoded_bytes"] == map_summary.stored_map_byte_count
+    assert first.summary[f"{selected_prefix}_map_coordinate_count"] == map_summary.coordinate_count
+    assert first.summary[f"{selected_prefix}_map_pack_count"] == map_summary.map_pack_count
+    assert first.summary[f"{selected_prefix}_map_object_kind_count"] == map_summary.object_kind_count
     (output / "v4-complete.json").write_text("{}\n")
 
     rebuilt = await compile_provider_graph_v4_rust(
@@ -314,10 +292,7 @@ async def test_wrapper_rebuilds_v1_checkpoint_without_migration(
     )
 
     assert rebuilt.checkpoint_reused is False
-    assert (
-        json.loads(checkpoint_path.read_text(encoding="utf-8"))["format"]
-        == compiler.PTG2_V4_GRAPH_CHECKPOINT_FORMAT
-    )
+    assert json.loads(checkpoint_path.read_text(encoding="utf-8"))["format"] == compiler.PTG2_V4_GRAPH_CHECKPOINT_FORMAT
 
 
 @pytest.mark.asyncio
@@ -342,8 +317,8 @@ async def test_python_scratch_rejects_dangling_and_unowned_paths(
     )
     unowned_output = tmp_path / "unowned-output"
     unowned_output.mkdir()
-    sentinel = unowned_output / "preserve.txt"
-    sentinel.write_text("preserve", encoding="ascii")
+    sentinel_marker = unowned_output / "preserve.txt"
+    sentinel_marker.write_text("preserve", encoding="ascii")
     with pytest.raises(RuntimeError, match="scratch owner"):
         await compile_provider_graph_v4_rust(
             graph_artifact_entries=artifacts,
@@ -353,7 +328,7 @@ async def test_python_scratch_rejects_dangling_and_unowned_paths(
             output_directory=unowned_output,
             binary_path=_binary(),
         )
-    assert sentinel.read_text(encoding="ascii") == "preserve"
+    assert sentinel_marker.read_text(encoding="ascii") == "preserve"
 
 
 @pytest.mark.asyncio
@@ -378,12 +353,8 @@ async def test_wrapper_rejects_component_fallback_summary_tampering(
     validation_arguments_by_name = {
         "output_directory": output,
         "expected_input_bytes": int(summary_by_field["input_byte_count"]),
-        "expected_factor_edges": int(
-            summary_by_field["resource_admission"]["factor_edge_count"]
-        ),
-        "expected_factor_owners": int(
-            summary_by_field["resource_admission"]["factor_owner_count"]
-        ),
+        "expected_factor_edges": int(summary_by_field["resource_admission"]["factor_edge_count"]),
+        "expected_factor_owners": int(summary_by_field["resource_admission"]["factor_owner_count"]),
         "expected_options": expected_options,
         "allow_checkpoint": True,
     }
@@ -439,9 +410,7 @@ async def test_scope_prepass_rebuilds_deleted_scanner_scope(
 ) -> None:
     artifacts, _provider_map = _fixture(tmp_path)
     original_scope = next(
-        Path(str(artifact["path"]))
-        for artifact in artifacts
-        if artifact["name"] == "provider_npi_scope"
+        Path(str(artifact["path"])) for artifact in artifacts if artifact["name"] == "provider_npi_scope"
     )
     first = await compiler.prepare_provider_graph_v4_npi_scope_rust(
         graph_artifact_entries=artifacts,
@@ -471,19 +440,12 @@ async def test_scope_prepass_refuses_reciprocal_symlink(
     tmp_path: Path,
 ) -> None:
     artifacts, _provider_map = _fixture(tmp_path)
-    reciprocal_entry = next(
-        artifact for artifact in artifacts if artifact["name"] == "provider_npi_group"
-    )
+    reciprocal_entry = next(artifact for artifact in artifacts if artifact["name"] == "provider_npi_group")
     original_path = Path(str(reciprocal_entry["path"]))
     linked_path = tmp_path / "linked-reciprocal.bin"
     linked_path.symlink_to(original_path)
     linked_artifacts = tuple(
-        (
-            {**artifact, "path": str(linked_path)}
-            if artifact is reciprocal_entry
-            else artifact
-        )
-        for artifact in artifacts
+        ({**artifact, "path": str(linked_path)} if artifact is reciprocal_entry else artifact) for artifact in artifacts
     )
 
     with pytest.raises(RuntimeError, match="not a regular file"):
@@ -500,9 +462,7 @@ async def test_scope_prepass_refuses_reciprocal_digest_drift(
 ) -> None:
     artifacts, _provider_map = _fixture(tmp_path)
     reciprocal_path = next(
-        Path(str(artifact["path"]))
-        for artifact in artifacts
-        if artifact["name"] == "provider_npi_group"
+        Path(str(artifact["path"])) for artifact in artifacts if artifact["name"] == "provider_npi_group"
     )
     changed_bytes = bytearray(reciprocal_path.read_bytes())
     changed_bytes[-1] ^= 1

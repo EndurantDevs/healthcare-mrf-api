@@ -213,7 +213,7 @@ Per-import documentation:
 ## Local Development
 
 The importer and API run independently of any commercial scheduler. Use
-CPython 3.14 or newer, a native Rust toolchain (1.98.1 for the container build), PostgreSQL
+CPython 3.15 or newer, a native Rust toolchain (1.101.0 for the container build), PostgreSQL
 18 and Redis 7. Geographic workloads also use PostGIS. The Dockerfile builds on
 the machine's native architecture; its runtime contains importer dependencies
 and native binaries, with deployment and CI tooling excluded.
@@ -221,7 +221,7 @@ and native binaries, with deployment and CI tooling excluded.
 Install the pinned runtime and native build dependencies from the repository root:
 
 ```bash
-uv venv --python 3.14 --no-python-downloads .venv
+uv venv --python 3.15 --no-python-downloads .venv
 source .venv/bin/activate
 python scripts/python_locks.py check
 uv pip install --require-hashes -r requirements-runtime.lock

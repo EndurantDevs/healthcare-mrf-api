@@ -12,10 +12,10 @@ import pytest
 from process import provider_directory_retained_consumer_claim_store as claim_store
 from process import provider_directory_retained_handoff as retained_handoff
 from process.provider_directory_retained_artifact_contract import (
-    RANGED_STRONG_VALIDATOR,
-    STRONG_ETAG,
     BULK_NDJSON,
     FIXED_CATALOG,
+    RANGED_STRONG_VALIDATOR,
+    STRONG_ETAG,
     ArtifactLayoutRange,
     ArtifactObservation,
     ProducedArtifact,
@@ -175,9 +175,7 @@ def test_item_and_observation_digests_are_ordered_and_failures_are_terminal():
     reverse_census = item_census_digest([active_state, admitted_state])
     assert forward_census == reverse_census
     changed_state_by_field = dict(active_state, status="unaccounted")
-    assert item_census_digest([admitted_state, changed_state_by_field]) == (
-        forward_census
-    )
+    assert item_census_digest([admitted_state, changed_state_by_field]) == (forward_census)
     assert observation_set_digest([admitted_state, active_state]) == (
         observation_set_digest([active_state, admitted_state])
     )
@@ -333,9 +331,7 @@ def test_produced_artifact_uses_one_bounded_exact_range_snapshot():
         match="artifact_layout_range_invalid",
     ):
         ProducedArtifact(ranges=(object(),), **artifact_fields_by_name)
-    inconsistent_range = ArtifactLayoutRange(
-        **{**layout_range.__dict__, "raw_byte_count": 12}
-    )
+    inconsistent_range = ArtifactLayoutRange(**{**layout_range.__dict__, "raw_byte_count": 12})
     with pytest.raises(
         RetainedArtifactError,
         match="artifact_layout_range_invalid",
@@ -350,15 +346,15 @@ def test_produced_artifact_uses_one_bounded_exact_range_snapshot():
 
 
 def test_validator_capability_is_owner_bound_and_serialization_safe():
-    sentinel = "validator-secret-sentinel-0fb21"
+    sentinel_marker = "validator-secret-sentinel-0fb21"
     observation = ArtifactObservation(
         mode=RANGED_STRONG_VALIDATOR,
         byte_count=13,
         validator_kind=STRONG_ETAG,
-        validator=f'"{sentinel}"',
+        validator=f'"{sentinel_marker}"',
         immutable_identity_sha256=_digest("validator-private"),
     )
-    assert _open_private_validator(observation) == f'"{sentinel}"'
+    assert _open_private_validator(observation) == f'"{sentinel_marker}"'
     assert repr(observation.validator) == "<private-validator>"
     assert str(observation.validator) == "<private-validator>"
     validator_snapshot = copy.copy(observation.validator)
@@ -376,15 +372,15 @@ def test_validator_capability_is_owner_bound_and_serialization_safe():
             pickle.loads(serialized),
         )
     ).encode()
-    assert sentinel.encode() not in rendered
-    assert sentinel.encode() not in serialized
+    assert sentinel_marker.encode() not in rendered
+    assert sentinel_marker.encode() not in serialized
     for inert_observation in (copied, deep_copied, pickle.loads(serialized)):
         with pytest.raises(
             RetainedArtifactError,
             match="private_validator_unavailable",
         ) as error:
             _open_private_validator(inert_observation)
-        assert sentinel not in repr(error.value)
+        assert sentinel_marker not in repr(error.value)
 
 
 @pytest.mark.asyncio

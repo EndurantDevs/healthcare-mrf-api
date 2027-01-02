@@ -21,7 +21,6 @@ from process.provider_directory_retained_artifact_keys import (
     seal_private_value,
 )
 
-
 KEY_ID_ENV = "HLTHPRT_PROVIDER_DIRECTORY_RETAINED_ARTIFACT_KEY_ID"
 KEY_ENV = "HLTHPRT_PROVIDER_DIRECTORY_RETAINED_ARTIFACT_KEY"
 PREVIOUS_ENV = "HLTHPRT_PROVIDER_DIRECTORY_RETAINED_ARTIFACT_PREVIOUS_KEYRING"
@@ -92,9 +91,7 @@ def _render_exception_chain(error: BaseException) -> bytes:
     chain_parts: list[str] = []
     current_error: BaseException | None = error
     while current_error is not None:
-        chain_parts.extend(
-            (repr(current_error), str(current_error), repr(vars(current_error)))
-        )
+        chain_parts.extend((repr(current_error), str(current_error), repr(vars(current_error))))
         current_error = current_error.__cause__ or current_error.__context__
     return "".join(chain_parts).encode("utf-8", errors="backslashreplace")
 
@@ -102,10 +99,10 @@ def _render_exception_chain(error: BaseException) -> bytes:
 def test_secret_capabilities_are_redacted_and_serialize_only_inert_state(
     retained_keyring,
 ) -> None:
-    sentinel = "private-capability-sentinel-6c901"
-    context = _validated_key_context("safe-v1", sentinel + "x" * 32)
+    sentinel_marker = "private-capability-sentinel-6c901"
+    context = _validated_key_context("safe-v1", sentinel_marker + "x" * 32)
     ciphertext = seal_private_value(
-        sentinel,
+        sentinel_marker,
         purpose=LOCATOR_PRIVATE_VALUE,
         binding_sha256=PRIVATE_BINDING,
     )
@@ -132,7 +129,7 @@ def test_secret_capabilities_are_redacted_and_serialize_only_inert_state(
     ) as capability_error:
         _consume_private_value(opened, purpose=VALIDATOR_PRIVATE_VALUE)
     serialized_surfaces.append(_render_exception_chain(capability_error.value))
-    assert all(sentinel.encode() not in surface for surface in serialized_surfaces)
+    assert all(sentinel_marker.encode() not in surface for surface in serialized_surfaces)
 
 
 def test_stable_facade_does_not_export_raw_secret_capabilities() -> None:

@@ -117,11 +117,11 @@ async def test_shared_graph_converter_stderr_and_failure_paths(
         lambda **_kwargs: ({}, expected),
     )
     monkeypatch.setattr(rust_scanner.asyncio, "create_subprocess_exec", spawn)
-    sentinel = object()
+    sentinel_marker = object()
     monkeypatch.setattr(
         rust_scanner,
         "_parse_shared_graph_summary_frame",
-        lambda *_args, **_kwargs: sentinel,
+        lambda *_args, **_kwargs: sentinel_marker,
     )
     if returncode:
         with pytest.raises(RuntimeError, match="exit code 2"):
@@ -137,7 +137,7 @@ async def test_shared_graph_converter_stderr_and_failure_paths(
                 provider_set_key_map_path=provider_map,
                 output_directory=tmp_path / "success-output",
             )
-            is sentinel
+            is sentinel_marker
         )
 
 

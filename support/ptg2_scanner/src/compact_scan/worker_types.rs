@@ -126,7 +126,7 @@ impl QueueByteMetrics {
         let byte_count = byte_count as u64;
         let _ = self
             .queued_bytes
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |queued| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |queued| {
                 Some(queued.saturating_sub(byte_count))
             });
     }

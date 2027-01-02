@@ -198,7 +198,7 @@ impl Write for DigestWriter {
         let requested = buffer.len() as u64;
         if self
             .aggregate_bytes
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |bytes| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |bytes| {
                 bytes
                     .checked_add(requested)
                     .filter(|next| *next <= self.max_output_bytes)

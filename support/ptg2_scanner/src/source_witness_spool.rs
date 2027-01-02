@@ -63,7 +63,7 @@ impl SourceWitnessScratchBudget {
 
     pub(crate) fn reserve(&self, byte_count: u64) -> io::Result<()> {
         self.used_bytes
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 current
                     .checked_add(byte_count)
                     .filter(|projected| *projected <= self.byte_limit)

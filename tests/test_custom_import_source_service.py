@@ -454,7 +454,7 @@ async def test_unavailable_diagnostics_keep_private_values(monkeypatch, caplog, 
     )
     assert log_entry.args == (f"source_{stage}", "database", "unknown", "sqlalchemy_statement", False, False)
     assert not log_entry.exc_info and log_entry.exc_text is None and log_entry.stack_info is None
-    assert not any(sentinel in caplog.text for sentinel in ("synthetic-", "synthetic_sql"))
+    assert not any(sentinel_marker in caplog.text for sentinel_marker in ("synthetic-", "synthetic_sql"))
     assert request.body == b"" or request.body.decode() not in caplog.text
 
 

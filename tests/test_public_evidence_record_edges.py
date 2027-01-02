@@ -41,9 +41,7 @@ def _token_input(
         "tin_type": tin_type,
         "token_policy_contract_id": contract_id,
         "token_policy_id": policy_id,
-        "token_policy_descriptor_sha256": (
-            token_policy.token_policy_descriptor_sha256(contract_id, policy_id)
-        ),
+        "token_policy_descriptor_sha256": (token_policy.token_policy_descriptor_sha256(contract_id, policy_id)),
         "locator_128": full_hmac[:32],
         "full_hmac_sha256": full_hmac,
     }
@@ -243,9 +241,7 @@ def test_malformed_and_closed_release_temporal_edges_fail_closed() -> None:
         record.build_public_evidence_record(nppes, raw)
 
     closed_input = release_input("nppes_entity_address")
-    closed_input["effective_interval"] = release.CanonicalUtcInterval(
-        "2026-07-01T00:00:00Z", "2026-07-02T00:00:00Z"
-    )
+    closed_input["effective_interval"] = release.CanonicalUtcInterval("2026-07-01T00:00:00Z", "2026-07-02T00:00:00Z")
     closed_source = release.build_public_evidence_source_release(closed_input)
     raw = enumeration_input(closed_source)
     with pytest.raises(primitive.PublicEvidenceRecordError):
@@ -273,23 +269,17 @@ def test_address_freshness_cannot_postdate_record_observation(
         record.build_public_evidence_record(source, raw)
 
 
-def test_network_freshness_cannot_postdate_observation_or_heal_on_revalidation() -> (
-    None
-):
+def test_network_freshness_cannot_postdate_observation_or_heal_on_revalidation() -> None:
     source = source_release("public_provider_directory_fhir")
     raw = network_input(source)
     valid = record.build_public_evidence_record(source, raw)
-    future_address = valid.evidence.address._replace(
-        freshness_as_of="2026-07-01T12:00:01Z"
-    )
+    future_address = valid.evidence.address._replace(freshness_as_of="2026-07-01T12:00:01Z")
 
     raw["address"] = future_address
     with pytest.raises(primitive.PublicEvidenceRecordError):
         record.build_public_evidence_record(source, raw)
     with pytest.raises(primitive.PublicEvidenceRecordError):
-        record.validate_public_evidence_record(
-            valid._replace(evidence=valid.evidence._replace(address=future_address))
-        )
+        record.validate_public_evidence_record(valid._replace(evidence=valid.evidence._replace(address=future_address)))
 
 
 @pytest.mark.parametrize(
@@ -313,9 +303,7 @@ def test_revalidation_rejects_policy_derived_name_tampering(
     tampered_evidence = normalized.evidence._replace(**{field_name: replacement})
 
     with pytest.raises(primitive.PublicEvidenceRecordError):
-        record.validate_public_evidence_record(
-            normalized._replace(evidence=tampered_evidence)
-        )
+        record.validate_public_evidence_record(normalized._replace(evidence=tampered_evidence))
 
 
 def test_revalidation_rejects_foreign_evidence_and_noncanonical_source_order() -> None:
@@ -350,12 +338,10 @@ def test_name_preserves_source_text_under_a_pinned_normalization_contract() -> N
     )
 
     assert spaced_record.evidence.source_reported_name == spaced_name
-    assert spaced_record.evidence.normalized_name_sha256 == (
-        canonical_record.evidence.normalized_name_sha256
-    )
+    assert spaced_record.evidence.normalized_name_sha256 == (canonical_record.evidence.normalized_name_sha256)
     assert spaced_record.evidence_ref != canonical_record.evidence_ref
     assert spaced_record.evidence.name_normalization_contract_id == (
-        "unicode_16_0_0_nfkc_whitespace_casefold_sha256_v1"
+        "unicode_17_0_0_nfkc_whitespace_casefold_sha256_v1"
     )
 
 
@@ -383,9 +369,7 @@ def test_token_policy_profiles_have_frozen_ein_and_npi_vectors() -> None:
         token_policy.token_policy_descriptor_sha256(public_contract, public_policy)
         == "11ee8cd5ad272d7d2aa61fe883747853c2ced65b50ce2445fcd4a1c54aa63198"
     )
-    assert opaque_tax_identity("npi").tax_identity_ref == (
-        "petax1_Bw_tM2a2TSgHIxn4zzGPpqpLWGLGXY5Ld3HNG0n0d0o"
-    )
+    assert opaque_tax_identity("npi").tax_identity_ref == ("petax1_Bw_tM2a2TSgHIxn4zzGPpqpLWGLGXY5Ld3HNG0n0d0o")
 
 
 def test_token_policy_rejects_legacy_npi_and_binds_full_hmac() -> None:
@@ -445,9 +429,7 @@ def test_non_ascii_derived_references_fail_with_uniform_error() -> None:
             membership_state="members_present",
         ),
     )
-    tampered_group = provider_group(source_release_descriptor)._replace(
-        provider_group_ref="pegrp1_é"
-    )
+    tampered_group = provider_group(source_release_descriptor)._replace(provider_group_ref="pegrp1_é")
     tampered_evidence = normalized.evidence._replace(provider_group=tampered_group)
     for tampered in (
         normalized._replace(evidence=tampered_evidence),
@@ -462,12 +444,8 @@ def test_non_ascii_derived_references_fail_with_uniform_error() -> None:
         fhir_release,
         relationship_input(fhir_release, "fhir_same_organization_identifier"),
     )
-    tampered_entity = fhir_record.evidence.source_entity._replace(
-        source_entity_ref="peent1_é"
-    )
+    tampered_entity = fhir_record.evidence.source_entity._replace(source_entity_ref="peent1_é")
     with pytest.raises(primitive.PublicEvidenceRecordError):
         record.validate_public_evidence_record(
-            fhir_record._replace(
-                evidence=fhir_record.evidence._replace(source_entity=tampered_entity)
-            )
+            fhir_record._replace(evidence=fhir_record.evidence._replace(source_entity=tampered_entity))
         )

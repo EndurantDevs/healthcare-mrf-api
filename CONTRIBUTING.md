@@ -101,7 +101,7 @@ CI also runs pinned `ty 1.5.0` with its default diagnostics against:
   under `main.py`, `api/`, `db/`, `process/`, `public_evidence/`, `service/`,
   `scripts/`, or `support/`.
 
-`uv` manages the Python 3.14.7 tool environment separately from the verified
+`uv` manages the Python 3.15.3 tool environment separately from the verified
 application dependencies, which `ty` uses to resolve real dependency APIs. A
 dependency-member canary checks that inference remains active before each pass.
 

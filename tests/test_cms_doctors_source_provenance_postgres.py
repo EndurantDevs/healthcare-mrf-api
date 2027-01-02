@@ -292,9 +292,9 @@ async def test_real_second_copy_failure_drops_only_owned_stage(sidecar_db, tmp_p
     database = sidecar_db.database
     module = education if kind == "education" else groups
     original_create = module.create_doctors_stage
-    sentinel = f'"{sidecar_db.schema}".sidecar_cleanup_sentinel'
+    sentinel_marker = f'"{sidecar_db.schema}".sidecar_cleanup_sentinel'
     async with database.transaction():
-        await database.status(f"CREATE TABLE {sentinel} (marker integer PRIMARY KEY)")
+        await database.status(f"CREATE TABLE {sentinel_marker} (marker integer PRIMARY KEY)")
 
     async def reject_second_batch(current, model, import_date, schema):
         created = await original_create(current, model, import_date, schema)
@@ -317,5 +317,5 @@ async def test_real_second_copy_failure_drops_only_owned_stage(sidecar_db, tmp_p
         await sidecar_db.connection.fetchval("SELECT to_regclass($1)", f"{sidecar_db.schema}.{stage.__tablename__}")
         is None
     )
-    assert await sidecar_db.connection.fetchval("SELECT to_regclass($1)", sentinel) is not None
+    assert await sidecar_db.connection.fetchval("SELECT to_regclass($1)", sentinel_marker) is not None
     assert await database.scalar(text("SELECT 1")) == 1

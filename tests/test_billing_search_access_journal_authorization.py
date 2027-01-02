@@ -4,9 +4,9 @@
 from __future__ import annotations
 
 import hashlib
+import sys
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
-import sys
 
 import pytest
 
@@ -68,12 +68,12 @@ def test_capability_subclasses_cannot_forge_provenance_authority():
 
 
 def test_claim_key_subclasses_cannot_inject_error_text():
-    sentinel = "SENSITIVE-MAGIC-METHOD-ECHO"
+    sentinel_marker = "SENSITIVE-MAGIC-METHOD-ECHO"
 
     class RaisingKey(str):
         def __eq__(self, other):
             del other
-            raise access.BillingSearchAccessError(sentinel)
+            raise access.BillingSearchAccessError(sentinel_marker)
 
         __hash__ = str.__hash__
 
@@ -87,7 +87,7 @@ def test_claim_key_subclasses_cannot_inject_error_text():
             trusted_now=NOW,
         )
     assert str(error.value) == "billing_search_access_invalid"
-    assert sentinel not in str(error.value)
+    assert sentinel_marker not in str(error.value)
 
     with pytest.raises(
         access.BillingSearchAccessError,

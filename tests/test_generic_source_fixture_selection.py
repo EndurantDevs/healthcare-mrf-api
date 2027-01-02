@@ -243,18 +243,18 @@ async def test_approved_capture_recipe_preserves_named_resource_relation(monkeyp
 @pytest.mark.parametrize("named", [False, True])
 async def test_source_fixture_selects_named_enrollment_only_when_requested(monkeypatch, named):
     selection_events = []
-    sentinel = object()
+    sentinel_marker = object()
 
     @asynccontextmanager
     async def selected():
         selection_events.append(named)
-        yield sentinel
+        yield sentinel_marker
         selection_events.append("cleaned")
 
     monkeypatch.setattr(source, "_named_generic_source", lambda _: selected() if named else None)
     monkeypatch.setattr(source, "_legacy_generic_source", lambda _: selected() if not named else None)
     async with source.native_generic_source(monkeypatch, named=named) as actual:
-        assert actual is sentinel and selection_events == [named]
+        assert actual is sentinel_marker and selection_events == [named]
     assert selection_events == [named, "cleaned"]
 
 

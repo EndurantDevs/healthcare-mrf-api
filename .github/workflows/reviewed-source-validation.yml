@@ -27,9 +27,9 @@ jobs:
   hosted:
     name: Hosted validation
     if: github.repository == 'EndurantDevs/healthcare-mrf-api' && github.ref == 'refs/heads/dev' && github.ref_protected
-    uses: EndurantDevs/endurant-ci/.github/workflows/healthcare.yml@0f2a66b5e3430a92c43437933cdd0dec92ea6f80
+    uses: EndurantDevs/endurant-ci/.github/workflows/healthcare.yml@47f4bc3b1e6c6c207b5e4ca90c249712b8c0bf6e
     with:
-      ci_revision: 0f2a66b5e3430a92c43437933cdd0dec92ea6f80
+      ci_revision: 47f4bc3b1e6c6c207b5e4ca90c249712b8c0bf6e
       reviewed_source_sha: ${{ inputs.source_sha }}
       reviewed_base_sha: ${{ inputs.base_sha }}
       reviewed_source_tree: ${{ inputs.source_tree }}
@@ -41,7 +41,7 @@ jobs:
     permissions:
       contents: read
     env:
-      CI_REVISION: 0f2a66b5e3430a92c43437933cdd0dec92ea6f80
+      CI_REVISION: 47f4bc3b1e6c6c207b5e4ca90c249712b8c0bf6e
       CI_ROOT: ${{ github.workspace }}/ci
       SOURCE_ROOT: ${{ github.workspace }}/source
       REVIEWED_SOURCE_SHA: ${{ inputs.source_sha }}
@@ -72,7 +72,7 @@ jobs:
       - name: Install uv-managed Python
         run: bash "$CI_ROOT/scripts/setup_python"
       - name: Create isolated Python environment
-        run: uv venv --python 3.14.7 --no-python-downloads .venv
+        run: uv venv --python 3.15.3 --no-python-downloads .venv
         working-directory: source
       - name: Check public repository hygiene
         run: .venv/bin/python scripts/ci/public_hygiene.py
@@ -92,8 +92,8 @@ jobs:
           CARGO_BUILD_JOBS: '2'
         run: |
           test "$(id -u)" -ne 0
-          rustup toolchain install 1.98.1 --profile minimal --no-self-update
-          cargo +1.98.1 test --locked --manifest-path support/ptg2_scanner/Cargo.toml --bin ptg2_scanner \
+          rustup toolchain install 1.101.0 --profile minimal --no-self-update
+          cargo +1.101.0 test --locked --manifest-path support/ptg2_scanner/Cargo.toml --bin ptg2_scanner \
             main_test_suite::cases::scanner_and_v3_finalizer::owned_unlink_failure_prevents_finalizer_publication \
             -- --exact --nocapture
         working-directory: source

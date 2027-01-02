@@ -213,12 +213,12 @@ def _supports_compact_v2_stream(source_export):
     )
 
 
-async def _next_compact_v2_chunk(iterator, sentinel):
+async def _next_compact_v2_chunk(iterator, sentinel_marker):
     """Fetch the next binary chunk from a compact_v2 stream iterator or return sentinel at EOF."""
     try:
         return await anext(iterator)
     except StopAsyncIteration:
-        return sentinel
+        return sentinel_marker
 
 
 async def _is_compact_v2_chunks_accepted(chunks_factory, feed_fn):

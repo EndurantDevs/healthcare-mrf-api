@@ -88,12 +88,12 @@ async def test_import_preserves_another_runs_active_source_root(tmp_path, monkey
     active_root = tmp_path / "hospital-mrf-source-active-run"
     (active_root / "raw").mkdir(parents=True)
     (active_root / "raw" / "source.json").write_bytes(b"{}")
-    sentinel = tmp_path / "unrelated.tmp"
-    sentinel.write_bytes(b"preserve")
+    sentinel_marker = tmp_path / "unrelated.tmp"
+    sentinel_marker.write_bytes(b"preserve")
 
     async def sync_registry(*_args: Any) -> None:
         assert active_root.is_dir()
-        assert sentinel.read_bytes() == b"preserve"
+        assert sentinel_marker.read_bytes() == b"preserve"
         raise RuntimeError("stop after scratch check")
 
     monkeypatch.setattr(orchestrator, "sync_registry", sync_registry)
@@ -108,4 +108,4 @@ async def test_import_preserves_another_runs_active_source_root(tmp_path, monkey
         await orchestrator._run_import({}, {}, (), _ArtifactStore(tmp_path), [], "hospital-prices:test", 300)
 
     assert active_root.is_dir()
-    assert sentinel.read_bytes() == b"preserve"
+    assert sentinel_marker.read_bytes() == b"preserve"

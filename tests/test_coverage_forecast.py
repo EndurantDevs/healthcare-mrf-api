@@ -350,6 +350,18 @@ def test_rust_toolchain_transition_allows_only_the_exact_upgrade() -> None:
         for error in ratchet._compare_baselines(lower_coverage, reference)
     )
 
+    next_reference = json.loads(json.dumps(candidate))
+    next_candidate = json.loads(json.dumps(next_reference))
+    next_candidate["reports"]["rust"]["scope"]["policy"]["rust"] = "1.101.0"
+    next_candidate["reports"]["rust"]["scope"]["policy"]["cargo_llvm_cov"] = "0.9.4"
+    assert ratchet._compare_baselines(next_candidate, next_reference) == []
+
+    partial_upgrade = json.loads(json.dumps(next_reference))
+    partial_upgrade["reports"]["rust"]["scope"]["policy"]["rust"] = "1.101.0"
+    assert "rust: measurement policy changed rust" in ratchet._compare_baselines(partial_upgrade, next_reference)
+
+    assert "rust: measurement policy changed rust" in ratchet._compare_baselines(next_reference, next_candidate)
+
 
 def test_forecast_refuses_mutable_or_short_base_identifiers(tmp_path: Path) -> None:
     """The CI adapter never falls back to an ambiguous target revision."""

@@ -3,6 +3,7 @@
 
 import asyncio
 import hashlib
+import inspect
 import json
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -170,7 +171,7 @@ async def test_readiness_selects_office4_without_receipt(monkeypatch, count):
         assert len(recipes) == count and approved == case.approved and pin == case.pin
         assert request.revision == 4 and request.inventory_root is None
         assert request.source_manifest is manifest and callable(request.derivation_sink)
-        assert not asyncio.iscoroutinefunction(request.derivation_sink)
+        assert not inspect.iscoroutinefunction(request.derivation_sink)
         for recipe in recipes:
             assert request.derivation_sink(_derivation(recipe)) is None
         return None

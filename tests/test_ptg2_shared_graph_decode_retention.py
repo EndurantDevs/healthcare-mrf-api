@@ -66,9 +66,7 @@ def test_graph_owner_normalization_cancellation_releases_partial_claims():
 def test_graph_owner_normalization_deduplicates_with_budget():
     budget = CandidateAuditDecodedRetentionBudget(maximum_bytes=4096)
 
-    owner_keys, owner_key_set, retained_bytes = (
-        shared_readers._budgeted_graph_owner_keys((1, 1), budget)
-    )
+    owner_keys, owner_key_set, retained_bytes = shared_readers._budgeted_graph_owner_keys((1, 1), budget)
 
     assert owner_keys == (1,)
     assert owner_key_set == {1}
@@ -162,11 +160,7 @@ async def test_graph_decode_base_exception_releases_exact_claims(monkeypatch):
     monkeypatch.setattr(
         shared_readers,
         "_validated_graph_chunks",
-        Mock(
-            return_value=_AbortingGraphChunks(
-                {0: b"\x01\x00\x00\x00" * members_per_chunk}
-            )
-        ),
+        Mock(return_value=_AbortingGraphChunks({0: b"\x01\x00\x00\x00" * members_per_chunk})),
     )
     budget = CandidateAuditDecodedRetentionBudget()
     preflight_bytes = (
@@ -175,8 +169,7 @@ async def test_graph_decode_base_exception_releases_exact_claims(monkeypatch):
         + 2 * shared_readers._GRAPH_PREFLIGHT_CHUNK_MEMBERSHIP_BYTES
     )
     result_bytes = (
-        shared_readers._GRAPH_RESULT_OWNER_BYTES
-        + selected_member_count * shared_readers._GRAPH_RESULT_MEMBERSHIP_BYTES
+        shared_readers._GRAPH_RESULT_OWNER_BYTES + selected_member_count * shared_readers._GRAPH_RESULT_MEMBERSHIP_BYTES
     )
 
     with pytest.raises(_GraphDecodeAbort, match="stop"):
@@ -191,8 +184,8 @@ async def test_graph_decode_base_exception_releases_exact_claims(monkeypatch):
 
 
 @pytest.mark.skipif(
-    sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 14),
-    reason="retention constants are calibrated against CPython 3.14",
+    sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 15),
+    reason="retention constants are calibrated against CPython 3.15",
 )
 def test_direct_graph_decode_peak_fits_cpython_result_claim():
     member_count = 100_000
@@ -204,22 +197,14 @@ def test_direct_graph_decode_peak_fits_cpython_result_claim():
         owner_keys=(1,),
         max_members=None,
     )
-    raw_members = b"".join(
-        (first_member + ordinal).to_bytes(8, "little")
-        for ordinal in range(member_count)
-    )
+    raw_members = b"".join((first_member + ordinal).to_bytes(8, "little") for ordinal in range(member_count))
     raw_chunks_by_key = {
-        chunk_key: raw_members[
-            offset : offset + shared_readers.PTG2_V3_GRAPH_CHUNK_BYTES
-        ]
-        for chunk_key, offset in enumerate(
-            range(0, len(raw_members), shared_readers.PTG2_V3_GRAPH_CHUNK_BYTES)
-        )
+        chunk_key: raw_members[offset : offset + shared_readers.PTG2_V3_GRAPH_CHUNK_BYTES]
+        for chunk_key, offset in enumerate(range(0, len(raw_members), shared_readers.PTG2_V3_GRAPH_CHUNK_BYTES))
     }
     locator_by_owner = {1: (0, 0, member_count, member_count)}
     claimed_result_bytes = (
-        shared_readers._GRAPH_RESULT_OWNER_BYTES
-        + member_count * shared_readers._GRAPH_RESULT_MEMBERSHIP_BYTES
+        shared_readers._GRAPH_RESULT_OWNER_BYTES + member_count * shared_readers._GRAPH_RESULT_MEMBERSHIP_BYTES
     )
 
     tracemalloc.start()

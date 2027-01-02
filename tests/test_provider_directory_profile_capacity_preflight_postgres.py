@@ -849,7 +849,7 @@ async def _ordinary_signed_request(monkeypatch, ordinary, baseline, execution, i
 async def _ordinary_execution_rollback(monkeypatch, ordinary, task_by_field, run_id, incumbent):
     """Fail only after real native cutover writes, before transaction commit."""
     original_apply = importer._apply_locked_provider_directory_artifact_bundle
-    sentinel = RuntimeError("synthetic cutover rollback")
+    sentinel_marker = RuntimeError("synthetic cutover rollback")
 
     async def rollback_after_apply(*args, **kwargs):
         await original_apply(*args, **kwargs)
@@ -857,13 +857,13 @@ async def _ordinary_execution_rollback(monkeypatch, ordinary, task_by_field, run
             "SELECT generation_id <> :old FROM mrf.provider_directory_profile_serving_generation WHERE singleton_key='global'",
             old="pdprofile_" + "1" * 32,
         )
-        raise sentinel
+        raise sentinel_marker
 
     with monkeypatch.context() as failure:
         failure.setattr(importer, "_apply_locked_provider_directory_artifact_bundle", rollback_after_apply)
         with pytest.raises(RuntimeError, match="synthetic cutover rollback") as raised:
             await importer.process_data({"context": {}, "control_run_id": run_id}, task_by_field)
-        assert raised.value is sentinel
+        assert raised.value is sentinel_marker
     assert (
         await ordinary.scalar("SELECT jsonb_agg(to_jsonb(profile)) FROM mrf.provider_directory_profile profile")
         == incumbent

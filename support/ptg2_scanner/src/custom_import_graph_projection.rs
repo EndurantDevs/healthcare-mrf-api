@@ -308,7 +308,7 @@ fn push_scalar(
     output.scalars[1].push(V::Integer(slot.into()));
     output.scalars[2].push(V::Text(kind.to_owned()));
     output.scalars[3].push(V::Text(state(cell).into()));
-    for lane in 4..10 {
+    for (lane, column) in output.scalars.iter_mut().enumerate().take(10).skip(4) {
         let value = match (lane, kind, cell) {
             (4, "string", SourceValue::Text(value)) | (6, "decimal", SourceValue::Text(value)) => {
                 V::Text(value.clone())
@@ -317,7 +317,7 @@ fn push_scalar(
             (7, "boolean", SourceValue::Boolean(value)) => V::Boolean(*value),
             _ => V::Null,
         };
-        output.scalars[lane].push(value);
+        column.push(value);
     }
     let strings = kind.len() + state(cell).len();
     let text_bytes = if let ("string", SourceValue::Text(value)) = (kind, cell) {

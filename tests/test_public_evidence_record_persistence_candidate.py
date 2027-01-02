@@ -8,9 +8,9 @@ import hashlib
 import pytest
 
 from public_evidence import evidence_record_contract as record_contract
-from public_evidence.evidence_record_policies import NETWORK_RECORD_FIELDS
 from public_evidence import record_persistence_candidate_contract as candidate_contract
 from public_evidence import record_persistence_candidate_primitives as candidate_primitive
+from public_evidence.evidence_record_policies import NETWORK_RECORD_FIELDS
 from tests.public_evidence_record_support import (
     address_input,
     enumeration_input,
@@ -74,9 +74,7 @@ def test_all_record_variants_build_one_common_link_vector_and_typed_row(
     link_count: int,
 ) -> None:
     source_record_value = _records_by_name()[case_name]
-    candidate = candidate_contract.build_public_evidence_record_persistence_candidate(
-        source_record_value
-    )
+    candidate = candidate_contract.build_public_evidence_record_persistence_candidate(source_record_value)
 
     assert type(candidate.typed_row) is row_type
     assert str(candidate.typed_row) == repr(candidate.typed_row)
@@ -86,12 +84,8 @@ def test_all_record_variants_build_one_common_link_vector_and_typed_row(
     assert candidate.common_row.source_record_count == link_count
     assert candidate.common_row.typed_row_sha256 == candidate.typed_row.row_sha256
     assert candidate.common_row.record_type == source_record_value.record_type
-    assert candidate.common_row.relationship_class == (
-        source_record_value.evidence.relationship_class
-    )
-    assert tuple(link.source_record_ordinal for link in candidate.source_link_rows) == (
-        tuple(range(link_count))
-    )
+    assert candidate.common_row.relationship_class == (source_record_value.evidence.relationship_class)
+    assert tuple(link.source_record_ordinal for link in candidate.source_link_rows) == (tuple(range(link_count)))
     assert tuple(link.source_record_ref for link in candidate.source_link_rows) == (
         tuple(
             source_record_value_item.source_record_ref
@@ -101,17 +95,12 @@ def test_all_record_variants_build_one_common_link_vector_and_typed_row(
     assert all(
         link.evidence_ref == candidate.common_row.evidence_ref
         and link.source_release_ref == candidate.common_row.source_release_ref
-        and link.source_release_contract_sha256
-        == candidate.common_row.source_release_contract_sha256
+        and link.source_release_contract_sha256 == candidate.common_row.source_release_contract_sha256
         and link.source_kind == candidate.common_row.source_kind
         for link in candidate.source_link_rows
     )
 
-    rebuilt = (
-        candidate_contract.validate_public_evidence_record_persistence_candidate(
-            candidate
-        )
-    )
+    rebuilt = candidate_contract.validate_public_evidence_record_persistence_candidate(candidate)
     assert rebuilt == candidate
     assert rebuilt is not candidate
     assert rebuilt.record is not candidate.record
@@ -120,17 +109,13 @@ def test_all_record_variants_build_one_common_link_vector_and_typed_row(
 
 def test_relationship_and_name_rows_preserve_exact_normalized_semantics() -> None:
     candidate_by_name = {
-        name: candidate_contract.build_public_evidence_record_persistence_candidate(
-            evidence_record
-        )
+        name: candidate_contract.build_public_evidence_record_persistence_candidate(evidence_record)
         for name, evidence_record in _records_by_name().items()
     }
     relationship = candidate_by_name["relationship"].typed_row
     relationship_evidence = candidate_by_name["relationship"].record.evidence
     assert relationship.tax_identity_ref == relationship_evidence.tax_identity.tax_identity_ref
-    assert relationship.provider_group_ref == (
-        relationship_evidence.provider_group.provider_group_ref
-    )
+    assert relationship.provider_group_ref == (relationship_evidence.provider_group.provider_group_ref)
     assert relationship.related_npi == relationship_evidence.related_npi
     assert relationship.source_entity_ref is None
     assert relationship.membership_state == "members_present"
@@ -143,18 +128,14 @@ def test_relationship_and_name_rows_preserve_exact_normalized_semantics() -> Non
     assert name.source_entity_ref is None
     assert name.source_reported_name == name_evidence.source_reported_name
     assert name.name_kind == name_evidence.name_kind
-    assert name.name_normalization_contract_id == (
-        name_evidence.name_normalization_contract_id
-    )
+    assert name.name_normalization_contract_id == (name_evidence.name_normalization_contract_id)
     assert name.normalized_name_sha256 == name_evidence.normalized_name_sha256
     assert name.candidate_only is False
 
 
 def test_enumeration_address_and_network_rows_flatten_every_nested_value() -> None:
     candidate_by_name = {
-        name: candidate_contract.build_public_evidence_record_persistence_candidate(
-            evidence_record
-        )
+        name: candidate_contract.build_public_evidence_record_persistence_candidate(evidence_record)
         for name, evidence_record in _records_by_name().items()
     }
     enumeration = candidate_by_name["enumeration"].typed_row
@@ -168,21 +149,18 @@ def test_enumeration_address_and_network_rows_flatten_every_nested_value() -> No
     assert address.subject_npi == address_evidence.subject_npi
     assert address.source_entity_ref is None
     for field_name in address_evidence.address._fields:
-        assert getattr(address, field_name) == getattr(
-            address_evidence.address, field_name
-        )
+        assert getattr(address, field_name) == getattr(address_evidence.address, field_name)
 
     network = candidate_by_name["network"].typed_row
     network_evidence = candidate_by_name["network"].record.evidence
     assert network.npi == network_evidence.npi
     for field_name in network_evidence.address._fields:
-        assert getattr(network, field_name) == getattr(
-            network_evidence.address, field_name
-        )
+        assert getattr(network, field_name) == getattr(network_evidence.address, field_name)
     for field_name, _record_kind in NETWORK_RECORD_FIELDS:
-        assert getattr(network, f"{field_name}_ref") == getattr(
-            network_evidence.network_context, field_name
-        ).source_record_ref
+        assert (
+            getattr(network, f"{field_name}_ref")
+            == getattr(network_evidence.network_context, field_name).source_record_ref
+        )
     assert network.role_active is True
     assert network.pricing_bridge_state == "not_evaluated"
 
@@ -194,9 +172,7 @@ def test_record_input_reordering_is_canonical_but_membership_changes_identity() 
         record_contract.build_public_evidence_record(fhir, raw)
     )
     reordered_input_by_field = dict(raw)
-    reordered_input_by_field["source_records"] = tuple(
-        reversed(raw["source_records"])
-    )
+    reordered_input_by_field["source_records"] = tuple(reversed(raw["source_records"]))
     second = candidate_contract.build_public_evidence_record_persistence_candidate(
         record_contract.build_public_evidence_record(fhir, reordered_input_by_field)
     )
@@ -205,25 +181,17 @@ def test_record_input_reordering_is_canonical_but_membership_changes_identity() 
     nppes = source_release("nppes_entity_address")
     first_raw = enumeration_input(nppes)
     changed_input_by_field = dict(first_raw)
-    changed_input_by_field["source_records"] = (
-        source_record(nppes, "nppes_registry_record", seed="3"),
-    )
+    changed_input_by_field["source_records"] = (source_record(nppes, "nppes_registry_record", seed="3"),)
     first_member = candidate_contract.build_public_evidence_record_persistence_candidate(
         record_contract.build_public_evidence_record(nppes, first_raw)
     )
-    changed_member = (
-        candidate_contract.build_public_evidence_record_persistence_candidate(
-            record_contract.build_public_evidence_record(
-                nppes, changed_input_by_field
-            )
-        )
+    changed_member = candidate_contract.build_public_evidence_record_persistence_candidate(
+        record_contract.build_public_evidence_record(nppes, changed_input_by_field)
     )
     assert first_member.typed_row._replace(evidence_ref="", row_sha256="") == (
         changed_member.typed_row._replace(evidence_ref="", row_sha256="")
     )
-    assert first_member.common_row.source_link_vector_sha256 != (
-        changed_member.common_row.source_link_vector_sha256
-    )
+    assert first_member.common_row.source_link_vector_sha256 != (changed_member.common_row.source_link_vector_sha256)
     assert first_member.candidate_ref != changed_member.candidate_ref
 
 
@@ -241,36 +209,20 @@ def test_exact_utf8_name_digest_avoids_json_unicode_parity_dependency() -> None:
                 source_reported_name=reported_name,
             ),
         )
-        candidates.append(
-            candidate_contract.build_public_evidence_record_persistence_candidate(
-                normalized
-            )
-        )
+        candidates.append(candidate_contract.build_public_evidence_record_persistence_candidate(normalized))
 
     first, second = candidates
-    assert first.typed_row.normalized_name_sha256 == (
-        second.typed_row.normalized_name_sha256
-    )
-    assert first.typed_row.source_reported_name_utf8_sha256 == hashlib.sha256(
-        composed.encode("utf-8")
-    ).hexdigest()
-    assert second.typed_row.source_reported_name_utf8_sha256 == hashlib.sha256(
-        decomposed.encode("utf-8")
-    ).hexdigest()
-    assert first.typed_row.source_reported_name_utf8_sha256 != (
-        second.typed_row.source_reported_name_utf8_sha256
-    )
+    assert first.typed_row.normalized_name_sha256 == (second.typed_row.normalized_name_sha256)
+    assert first.typed_row.source_reported_name_utf8_sha256 == hashlib.sha256(composed.encode("utf-8")).hexdigest()
+    assert second.typed_row.source_reported_name_utf8_sha256 == hashlib.sha256(decomposed.encode("utf-8")).hexdigest()
+    assert first.typed_row.source_reported_name_utf8_sha256 != (second.typed_row.source_reported_name_utf8_sha256)
     assert first.typed_row.row_sha256 != second.typed_row.row_sha256
-    assert "source_reported_name" not in candidate_contract._row_payload(
-        first.typed_row
-    )
+    assert "source_reported_name" not in candidate_contract._row_payload(first.typed_row)
 
 
 def test_frozen_all_variant_candidate_vectors() -> None:
     candidate_by_name = {
-        name: candidate_contract.build_public_evidence_record_persistence_candidate(
-            evidence_record
-        )
+        name: candidate_contract.build_public_evidence_record_persistence_candidate(evidence_record)
         for name, evidence_record in _records_by_name().items()
     }
     vector_by_name = {
@@ -292,11 +244,11 @@ def test_frozen_all_variant_candidate_vectors() -> None:
             "f00b8e95a87407f9ed1577c751c9393aaa4a94c9047aea0becc40386c912ec46",
         ),
         "name": (
-            "pepc1_8lyb0rR7UStFNEK8h5W4ETNdZu-2QTgsPi2iMYSAeWQ",
-            "b05db87b5cd845645cc9fec0b220b3f817004b42123f4c17618dd15767db1c57",
-            "993d3cf89eeda797e62ccc86410f4ea3e1d92bfe667729f3ff859e0c3a95c426",
-            "3aec9bfca33a139893af7c986d5f62f7159755728995d7f2d3f0e0f5ef68e6fd",
-            "17310b08c62631b4e51841f18af96094b7f2981df3de0a8b5c99441498e16c91",
+            "pepc1_nrr-dKQjzGeBaAfnFrIm6sJqOflAntzx8jtuKDGNr68",
+            "7a37cd4863d8710bcda190182c9359f47255b4134aaef7c6061c637553342c35",
+            "fcb201a0ac11061934c379b672c97fc464f6d63e2649942ee18de1adf1c338bf",
+            "64483c6771cb1eac60e59db4319dd72993a397fcf4cd9f2ff8173f610cd21b24",
+            "92f599e1929d4d3826004288eda324b1ee434e561c4f50390285b4944bf34522",
         ),
         "enumeration": (
             "pepc1_ZNUNv6VH-mOpKEDaJlJWXQt8yqR_BuqL8QCBuddZ-X0",

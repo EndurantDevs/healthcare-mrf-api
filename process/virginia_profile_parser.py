@@ -105,7 +105,7 @@ def _is_sentinel_text(text_value: str) -> bool:
     lowered = text_value.casefold().strip(" .:")
     if not lowered:
         return True
-    return any(sentinel in lowered for sentinel in _NO_INFO_SENTINELS)
+    return any(sentinel_marker in lowered for sentinel_marker in _NO_INFO_SENTINELS)
 
 
 def _extract_restitle(chunk: str) -> tuple[str, int] | None:

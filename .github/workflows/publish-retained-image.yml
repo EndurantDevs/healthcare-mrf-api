@@ -33,7 +33,7 @@ jobs:
       actions: read
       packages: write
     env:
-      CI_REVISION: 0f2a66b5e3430a92c43437933cdd0dec92ea6f80
+      CI_REVISION: 47f4bc3b1e6c6c207b5e4ca90c249712b8c0bf6e
       PYTHONDONTWRITEBYTECODE: '1'
       IMAGE_ARTIFACT_ID: ${{ inputs.image_artifact_id }}
       MEASUREMENT_ARTIFACT_ID: ${{ inputs.measurement_artifact_id }}
@@ -44,7 +44,7 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: EndurantDevs/endurant-ci
-        ref: 0f2a66b5e3430a92c43437933cdd0dec92ea6f80
+        ref: 47f4bc3b1e6c6c207b5e4ca90c249712b8c0bf6e
         path: ci
         persist-credentials: false
     - name: Install pinned uv

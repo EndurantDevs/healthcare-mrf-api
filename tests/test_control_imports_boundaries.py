@@ -228,6 +228,8 @@ def test_import_run_cursor_rejects_invalid_and_normalizes_aware_time():
 
     with pytest.raises(ValueError, match="invalid cursor"):
         control_imports._decode_import_run_cursor("not-json")
+    with pytest.raises(ValueError, match="invalid cursor"):
+        control_imports._decode_import_run_cursor(f"{cursor}!")
     blank_payload = json.dumps({"created_at": "2026-07-21T00:00:00", "run_id": " "}).encode()
     blank_cursor = base64.urlsafe_b64encode(blank_payload).decode().rstrip("=")
     with pytest.raises(ValueError, match="invalid cursor"):

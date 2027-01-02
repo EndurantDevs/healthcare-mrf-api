@@ -607,11 +607,11 @@ async def test_invalid_key_creates_no_attempt(source_session, api_key):
 async def test_existing_attempt_is_preserved(source_session):
     session = source_session(SourceResponse())
     session.destination.mkdir()
-    sentinel = session.destination / "sentinel"
-    sentinel.write_text("keep")
+    sentinel_marker = session.destination / "sentinel"
+    sentinel_marker.write_text("keep")
     with pytest.raises(FileExistsError):
         await _acquire(session)
-    assert sentinel.read_text() == "keep" and not session.requests
+    assert sentinel_marker.read_text() == "keep" and not session.requests
 
 
 async def test_symlink_attempt_is_rejected(source_session, tmp_path):
