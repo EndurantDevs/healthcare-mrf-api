@@ -1,7 +1,6 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 """Pharmacy reports preserve exact offices and existing managed policy custody."""
 
-import json
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -203,3 +202,76 @@ async def test_report_http_collection_preserves_policy_and_manifest_headers(coll
     collection_context[1].assert_not_awaited()
     assert (await _post(collection_context, document, headers={"Authorization": "Bearer wrong"})).status == 403
     collection_context[1].assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_reports_facade_routes_network_scope_monkeypatches(monkeypatch):
+    import datetime
+
+    from tests.test_reports_api import _FakeMappingRowResult, _FakeMappingsResult
+
+    relation = '(SELECT * FROM "scoped_schema".report_addresses)'
+    scoped_param_calls: list[dict] = []
+
+    def fake_scoped_params(parameters):
+        scoped_param_calls.append(dict(parameters))
+        return {**parameters, "_scoped_marker": 1}
+
+    monkeypatch.setattr(reports, "_is_table_available", AsyncMock(return_value=False))
+    monkeypatch.setattr(reports, "_resolve_pharmacy_address_table_sql", AsyncMock(return_value=relation))
+    monkeypatch.setattr(reports, "is_scoped_address_relation", lambda candidate: candidate == relation)
+    monkeypatch.setattr(reports, "current_network_address_scope", lambda: object())
+    monkeypatch.setattr(reports, "scoped_address_parameters", fake_scoped_params)
+    monkeypatch.setattr(reports, "scoped_address_insurance_predicate", lambda: "TRUE /* custom_ins */")
+    monkeypatch.setattr(reports, "scoped_address_aca_insurance_predicate", lambda: "TRUE /* custom_aca */")
+
+    executed_statements: list[tuple[str, dict]] = []
+
+    class RecordingSession:
+        def __init__(self, result_obj):
+            self._result_obj = result_obj
+
+        async def execute(self, statement, parameters=None):
+            executed_statements.append((str(statement), dict(parameters or {})))
+            return self._result_obj
+
+    context = await reports._fetch_pharmacy_context(
+        RecordingSession(_FakeMappingRowResult(None)),
+        npi=101,
+        as_of=datetime.date(2026, 6, 14),
+    )
+    assert context is None
+    assert "ORDER BY" in executed_statements[-1][0]
+    assert "(a.address_precision = 'street') DESC" in executed_statements[-1][0]
+    assert executed_statements[-1][1]["_scoped_marker"] == 1
+
+    await reports._query_chain_summary(
+        RecordingSession(_FakeMappingRowResult({"summary": {}, "histogram": [], "states": []})),
+        names=["cvs"],
+        include_states=False,
+    )
+    assert "TRUE /* custom_ins */" in executed_statements[-1][0]
+    assert executed_statements[-1][1]["_scoped_marker"] == 1
+
+    await reports._query_pharmacy_state_stats(RecordingSession(_FakeMappingsResult([])))
+    assert "TRUE /* custom_aca */" in executed_statements[-1][0]
+    assert executed_statements[-1][1]["_scoped_marker"] == 1
+    assert len(scoped_param_calls) == 3
+
+
+def test_build_market_sql_accepts_positional_spec_and_rejects_mixed_kwargs():
+    spec = reports.MarketSqlSpec(
+        scope="state",
+        sort="access_score",
+        order="desc",
+        include_staffing=False,
+        has_partd=False,
+        has_license=False,
+        has_other_id=False,
+        state="TX",
+    )
+    positional = reports._build_market_sql(spec)
+    keyword = reports._build_market_sql(spec=spec)
+    assert positional == keyword
+    with pytest.raises(TypeError, match="either spec or keyword arguments"):
+        reports._build_market_sql(spec, state="CA")

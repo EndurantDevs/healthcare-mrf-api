@@ -2,50 +2,50 @@
 
 from __future__ import annotations
 
-import json
-import re
-import unicodedata
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 import sanic.exceptions
-from asyncpg import UndefinedTableError
+from asyncpg import UndefinedTableError as UndefinedTableError
 from sanic import Blueprint, response
 from sanic.exceptions import InvalidUsage
-from sqlalchemy import Float, and_, case, cast, func, or_, select, union_all
-from sqlalchemy.exc import ProgrammingError
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import and_, func, or_, select
 
 from api.endpoint.network_catalog import _catalog_response
-from api.endpoint.pagination import parse_bool_alias, parse_pagination
-from api.for_human import attributes_labels, benefits_labels
+from api.for_human import attributes_labels as attributes_labels
+from api.for_human import benefits_labels as benefits_labels
+from api.http.openapi_contract import openapi_query_params
 from api.network_address_scope import canonical_network_read, current_network_address_scope, scoped_aca_plan_clause
 from api.plan_local_pricing import (
-    FIND_PLAN_SUMMARY_FIELD_NAMES,
-    MAX_INT32,
     MAX_VALID_AGE,
     MAX_VALID_YEAR,
     MIN_VALID_AGE,
     MIN_VALID_YEAR,
-    LocalPriceScope,
-    PlanSearchCteInputs,
-    apply_scoped_price_bounds,
-    build_find_plan_response_body,
-    build_local_price_stats_cte,
-    build_per_issuer_ranked_cte,
-    build_plan_order_expressions,
-    build_plan_query_text_clause,
-    build_plan_search_ctes,
     collect_scoped_price_bounds,
     effective_age_band_clause,
     filter_age_specific_price_rows,
-    hydrate_find_plan_rows,
     parse_bounded_int,
-    parse_find_plan_extras,
-    resolved_rating_area_list,
-    sort_entries_standard_variant_last,
 )
-from api.provider_detail_sql import any_bigint_filter, any_int_filter, any_string_filter
+from api.plans import (
+    compute_facets,
+    default_boolean_facets,
+    distinct_state_codes,
+    empty_facets,
+    get_list_param,
+    match_state_zip_rating_areas,
+    match_zip_rating_areas,
+    normalize_attribute_map,
+    normalize_county_name,
+    paired_rating_area_clause,
+    rating_areas_for_zip,
+    run_find_a_plan,
+    run_get_plan,
+    states_for_zip,
+    summary_attributes_to_dict,
+    summary_benefits_to_dict,
+    zip_counties_by_state,
+)
+from api.provider_detail_sql import any_bigint_filter, any_string_filter
 from db.connection import db as sa_db
 from db.models import (
     GeoZipLookup,
@@ -63,11 +63,6 @@ from db.models import (
     PlanSearchSummary,
 )
 from db.tiger_models import ZipState
-from process.plan_network_state_filter import (
-    PlanNetworkStatsUnavailable,
-    parse_plan_network_state_params,
-    resolve_plan_network_state_clause,
-)
 
 
 def _prefix_range_bounds(prefix: str) -> tuple[str, str] | None:
@@ -172,7 +167,7 @@ PRICE_RATE_COLUMNS = (
 blueprint = Blueprint("plan", url_prefix="/plan", version=1)
 
 
-def _parse_bool(value: Optional[str], param_name: str) -> Optional[bool]:
+def _parse_bool(value: str | None, param_name: str) -> bool | None:
     if value in (None, "", "null"):
         return None
     if isinstance(value, bool):
@@ -185,7 +180,7 @@ def _parse_bool(value: Optional[str], param_name: str) -> Optional[bool]:
     raise InvalidUsage(f"Parameter '{param_name}' must be boolean-like")
 
 
-def _parse_float(value: Optional[str], param_name: str) -> Optional[float]:
+def _parse_float(value: str | None, param_name: str) -> float | None:
     if value in (None, "", "null"):
         return None
     try:
@@ -194,7 +189,7 @@ def _parse_float(value: Optional[str], param_name: str) -> Optional[float]:
         raise InvalidUsage(f"Parameter '{param_name}' must be numeric") from exc
 
 
-def _append_filter(filters_by_name: Dict[str, Any], key: str, value: Any):
+def _append_filter(filters_by_name: dict[str, Any], key: str, value: Any):
     if value is None or value == "":
         return
     filters_by_name[key] = value
@@ -305,334 +300,21 @@ def _collect_price_bounds(query_result, *, is_tobacco: bool = False, age: int | 
     )
 
 
-def _default_boolean_facets():
-    return {name: {"true": 0, "false": 0, "null": 0} for name in SUMMARY_BOOLEAN_COLUMNS}
-
-
-def _empty_facets():
-    return {
-        "plan_types": [],
-        "metal_levels": [],
-        "csr_variations": [],
-        "boolean_filters": _default_boolean_facets(),
-    }
-
-
-async def _compute_facets(session, filtered_plans):
-    def _summary_join():
-        return filtered_plans.join(
-            plan_search_summary_table,
-            and_(
-                plan_search_summary_table.c.plan_id == filtered_plans.c.plan_id,
-                plan_search_summary_table.c.year == filtered_plans.c.year,
-            ),
-        )
-
-    async def _grouped_counts(column):
-        stmt = (
-            select(column.label("value"), func.count().label("count"))
-            .select_from(_summary_join())
-            .group_by(column)
-            .order_by(func.count().desc(), column)
-        )
-        result = await session.execute(stmt)
-        entries = []
-        for row in _result_rows(result):
-            row_dict = _row_to_dict(row)
-            value = row_dict.get("value")
-            if value in (None, ""):
-                continue
-            entries.append({"value": value, "count": int(row_dict.get("count") or 0)})
-        return entries
-
-    plan_type_facets = await _grouped_counts(plan_search_summary_table.c.plan_type)
-    metal_level_facets = await _grouped_counts(plan_search_summary_table.c.metal_level)
-    csr_facets = await _grouped_counts(plan_search_summary_table.c.csr_variation)
-
-    boolean_expressions = []
-    for name, column in SUMMARY_BOOLEAN_COLUMNS.items():
-        boolean_expressions.extend(
-            [
-                func.sum(case((column.is_(True), 1), else_=0)).label(f"{name}_true"),
-                func.sum(case((column.is_(False), 1), else_=0)).label(f"{name}_false"),
-                func.sum(case((column.is_(None), 1), else_=0)).label(f"{name}_null"),
-            ]
-        )
-    boolean_stmt = select(*boolean_expressions).select_from(_summary_join())
-    boolean_result = await session.execute(boolean_stmt)
-    boolean_rows = _result_rows(boolean_result)
-    boolean_row = _row_to_dict(boolean_rows[0]) if boolean_rows else {}
-    boolean_facets = _default_boolean_facets()
-    for name in SUMMARY_BOOLEAN_COLUMNS:
-        boolean_facets[name] = {
-            "true": int(boolean_row.get(f"{name}_true") or 0),
-            "false": int(boolean_row.get(f"{name}_false") or 0),
-            "null": int(boolean_row.get(f"{name}_null") or 0),
-        }
-
-    return {
-        "plan_types": plan_type_facets,
-        "metal_levels": metal_level_facets,
-        "csr_variations": csr_facets,
-        "boolean_filters": boolean_facets,
-    }
-
-
-def _normalize_attribute_map(attribute_map):
-    attributes_by_name = {}
-    if not attribute_map:
-        return attributes_by_name
-    for name, value in attribute_map.items():
-        attribute_dict = {}
-        if isinstance(value, dict):
-            attribute_dict.update(value)
-        else:
-            attribute_dict["attr_value"] = value
-        if "attr_value" not in attribute_dict:
-            attribute_dict["attr_value"] = None
-        if name in attributes_labels and "human_attr_name" not in attribute_dict:
-            attribute_dict["human_attr_name"] = attributes_labels[name]
-        attributes_by_name[name] = attribute_dict
-    return attributes_by_name
-
-
-def _get_list_param(args, name):
-    values = []
-    getlist = getattr(args, "getlist", None)
-    if callable(getlist):
-        raw_values = getlist(name)
-    else:
-        raw = args.get(name)
-        if raw is None:
-            raw_values = []
-        elif isinstance(raw, (list, tuple)):
-            raw_values = list(raw)
-        else:
-            raw_values = [raw]
-    for raw_value in raw_values:
-        if raw_value is None:
-            continue
-        if isinstance(raw_value, (list, tuple)):
-            tokens = raw_value
-        else:
-            tokens = str(raw_value).split(",")
-        for token in tokens:
-            cleaned = token.strip()
-            if cleaned:
-                values.append(cleaned)
-    return values
-
-
-def _summary_attributes_to_dict(payload):
-    if payload is None:
-        return {}
-    data = payload
-    if isinstance(payload, str):
-        try:
-            data = json.loads(payload)
-        except TypeError, ValueError:
-            return {}
-    if not isinstance(data, list):
-        return {}
-    attributes_by_name = {}
-    for attribute_entry in sort_entries_standard_variant_last(data):
-        if not isinstance(attribute_entry, dict):
-            continue
-        name = attribute_entry.get("attr_name")
-        if not name:
-            continue
-        attributes_by_name[name] = {"attr_value": attribute_entry.get("attr_value")}
-    return attributes_by_name
-
-
-def _summary_benefits_to_dict(payload):
-    if payload is None:
-        return {}
-    data = payload
-    if isinstance(payload, str):
-        try:
-            data = json.loads(payload)
-        except TypeError, ValueError:
-            return {}
-    if not isinstance(data, list):
-        return {}
-    benefits_by_name = {}
-    for benefit_entry in sort_entries_standard_variant_last(data):
-        if not isinstance(benefit_entry, dict):
-            continue
-        name = benefit_entry.get("benefit_name")
-        if not name:
-            continue
-        benefits_by_name[name] = dict(benefit_entry)
-        if name in benefits_labels:
-            benefits_by_name[name]["human_attr_name"] = benefits_labels[name]
-    return benefits_by_name
-
-
-def _distinct_state_codes(query_result) -> list[str]:
-    """Return sorted nonempty state codes from a one-column query."""
-
-    return sorted(state_record[0] for state_record in _result_rows(query_result) if state_record[0])
-
-
-_COUNTY_SUFFIX_RE = re.compile(
-    r"\s+(?:county|parish|borough|census\s+area|municipality|city\s+and\s+borough)$", re.IGNORECASE
-)
-_COUNTY_ALIASES = {
-    "la": "losangeles",
-    "lacounty": "losangeles",
-    "vermillion": "vermilion",
-}
-
-
-def _normalize_county_name(raw_name: str | None) -> str:
-    folded = unicodedata.normalize("NFKD", raw_name or "").encode("ascii", "ignore").decode("ascii")
-    cleaned = re.sub(r"\s+", " ", folded.strip()).lower()
-    cleaned = _COUNTY_SUFFIX_RE.sub("", cleaned).strip()
-    cleaned = re.sub(r"\bst\.?\s+", "saint ", cleaned)
-    cleaned = re.sub(r"\bste\.?\s+", "sainte ", cleaned)
-    key = re.sub(r"[^a-z0-9]+", "", cleaned)
-    return _COUNTY_ALIASES.get(key, key)
-
-
-async def _zip_counties_by_state(session, padded_zip: str) -> dict[str, set[str]]:
-    counties_by_state: dict[str, set[str]] = {}
-    geo_stmt = select(geo_zip_lookup_table.c.state, geo_zip_lookup_table.c.county_name).where(
-        geo_zip_lookup_table.c.zip_code == padded_zip
-    )
-    try:
-        geo_rows = _result_rows(await session.execute(geo_stmt))
-    except ProgrammingError as exc:
-        if not isinstance(getattr(exc, "orig", None), UndefinedTableError):
-            raise
-        return counties_by_state
-    for geo_record in geo_rows:
-        st_code = str(geo_record[0] or "").strip().upper()
-        county_key = _normalize_county_name(geo_record[1])
-        if st_code and county_key:
-            counties_by_state.setdefault(st_code, set()).add(county_key)
-    return counties_by_state
-
-
-def _match_state_zip_rating_areas(st_rows, zip3: str, st_counties: set[str]) -> list[str]:
-    non_shop_rows = [rec for rec in st_rows if str(rec[4] or "").strip().upper() != "SHOP"]
-    zip3_hits: set[str] = set()
-    county_hits: set[str] = set()
-    for _st, county_val, row_zip3, area_id, _market in non_shop_rows or st_rows:
-        area_str = str(area_id or "").strip()
-        if not area_str:
-            continue
-        row_zip3_clean = str(row_zip3 or "").strip()
-        norm_county = _normalize_county_name(county_val)
-        if row_zip3_clean and norm_county:
-            if row_zip3_clean == zip3 and (norm_county in st_counties or not st_counties):
-                zip3_hits.add(area_str)
-        elif row_zip3_clean == zip3 and row_zip3_clean:
-            zip3_hits.add(area_str)
-        elif not row_zip3_clean and norm_county and norm_county in st_counties:
-            county_hits.add(area_str)
-    return sorted(zip3_hits or county_hits)
-
-
-def _match_zip_rating_areas(area_rows, zip3: str, counties_by_state: dict[str, set[str]]) -> dict[str, list[str]]:
-    rows_by_state: dict[str, list[Any]] = {}
-    for area_record in area_rows:
-        st_upper = str(area_record[0] or "").strip().upper()
-        if st_upper:
-            rows_by_state.setdefault(st_upper, []).append(area_record)
-    matched_by_state: dict[str, list[str]] = {}
-    for st_upper, st_rows in rows_by_state.items():
-        resolved = _match_state_zip_rating_areas(st_rows, zip3, counties_by_state.get(st_upper, set()))
-        if resolved:
-            matched_by_state[st_upper] = resolved
-    return matched_by_state
-
-
-def _paired_rating_area_clause(
-    state_col,
-    areas_by_state: dict[str, list[str]],
-    param_prefix: str,
-    *,
-    all_states: list[str] | None = None,
-):
-    branches = [
-        and_(
-            state_col == st_code,
-            any_string_filter(plan_prices_table.c.rating_area_id, area_ids, f"{param_prefix}_{st_code.lower()}"),
-        )
-        for st_code, area_ids in sorted(areas_by_state.items())
-    ]
-    unresolved_states = sorted(st for st in (all_states or []) if st not in areas_by_state)
-    if unresolved_states:
-        branches.append(any_string_filter(state_col, unresolved_states, f"{param_prefix}_fallback_states"))
-    return or_(*branches)
-
-
-async def _rating_areas_for_zip(session, zip_code: str, zip_states: list[str]) -> dict[str, list[str]]:
-    """Resolve per-state local ACA rating_area_id values for a 5-digit ZIP."""
-    digits = "".join(ch for ch in zip_code if ch.isdigit())
-    if len(digits) < 3 or not zip_states:
-        return {}
-    if len(digits) == 3:
-        zip3, counties_by_state = digits, {}
-    else:
-        padded_zip = digits[:5] if len(digits) >= 5 else digits.rjust(5, "0")
-        zip3 = padded_zip[:3]
-        counties_by_state = await _zip_counties_by_state(session, padded_zip)
-    area_stmt = select(
-        plan_rating_areas_table.c.state,
-        plan_rating_areas_table.c.county,
-        plan_rating_areas_table.c.zip3,
-        plan_rating_areas_table.c.rating_area_id,
-        plan_rating_areas_table.c.market,
-    ).where(any_string_filter(plan_rating_areas_table.c.state, zip_states, "zip_area_states"))
-    try:
-        area_rows = _result_rows(await session.execute(area_stmt))
-    except ProgrammingError as exc:
-        if not isinstance(getattr(exc, "orig", None), UndefinedTableError):
-            raise
-        return {}
-    return _match_zip_rating_areas(area_rows, zip3, counties_by_state)
-
-
-async def _states_for_zip(session, zip_code: str) -> list[str]:
-    digits = "".join(ch for ch in zip_code if ch.isdigit())
-    if len(digits) < 3:
-        return []
-    if len(digits) == 3:
-        padded_zip, zip3 = "", digits
-    else:
-        padded_zip = digits[:5] if len(digits) >= 5 else digits.rjust(5, "0")
-        zip3 = padded_zip[:3]
-    if padded_zip:
-        geo_stmt = select(func.distinct(geo_zip_lookup_table.c.state)).where(
-            geo_zip_lookup_table.c.zip_code == padded_zip
-        )
-        try:
-            geo_result = await session.execute(geo_stmt)
-        except ProgrammingError as exc:
-            if not isinstance(getattr(exc, "orig", None), UndefinedTableError):
-                raise
-        else:
-            geo_states = _distinct_state_codes(geo_result)
-            if geo_states:
-                return geo_states
-
-    stmt = select(func.distinct(plan_rating_areas_table.c.state)).where(plan_rating_areas_table.c.zip3 == zip3)
-    rating_area_result = await session.execute(stmt)
-    states = _distinct_state_codes(rating_area_result)
-    if states:
-        return states
-
-    if len(digits) < 5:
-        return []
-
-    fallback_stmt = select(zip_state_table.c.stusps).where(zip_state_table.c.zip == padded_zip)
-    try:
-        fallback_result = await session.execute(fallback_stmt)
-    except ProgrammingError:
-        return []
-    return _distinct_state_codes(fallback_result)
+_default_boolean_facets = default_boolean_facets
+_empty_facets = empty_facets
+_compute_facets = compute_facets
+_normalize_attribute_map = normalize_attribute_map
+_get_list_param = get_list_param
+_summary_attributes_to_dict = summary_attributes_to_dict
+_summary_benefits_to_dict = summary_benefits_to_dict
+_distinct_state_codes = distinct_state_codes
+_normalize_county_name = normalize_county_name
+_zip_counties_by_state = zip_counties_by_state
+_match_state_zip_rating_areas = match_state_zip_rating_areas
+_match_zip_rating_areas = match_zip_rating_areas
+_paired_rating_area_clause = paired_rating_area_clause
+_rating_areas_for_zip = rating_areas_for_zip
+_states_for_zip = states_for_zip
 
 
 @blueprint.get("/")
@@ -899,451 +581,53 @@ async def get_autocomplete_list(request):
 
 
 @blueprint.get("/search", name="find_a_plan")
+@openapi_query_params(
+    "age",
+    "csr_variations",
+    "deductible_max",
+    "deductible_min",
+    "exclude_issuer_ids",
+    "has_adult_dental",
+    "has_adult_vision",
+    "has_child_dental",
+    "has_child_vision",
+    "is_catastrophic",
+    "is_dental_only",
+    "is_hsa",
+    "is_off_exchange",
+    "is_on_exchange",
+    "issuer_id",
+    "issuer_ids",
+    "limit",
+    "metal_levels",
+    "moop_max",
+    "moop_min",
+    "network_state",
+    "network_state_mode",
+    "network_state_scope",
+    "offset",
+    "order",
+    "order_by",
+    "page",
+    "page_size",
+    "per_issuer_limit",
+    "plan_id",
+    "plan_types",
+    "premium_max",
+    "premium_min",
+    "q",
+    "rating_area",
+    "start",
+    "state",
+    "telehealth_supported",
+    "tobacco",
+    "top_plans_per_issuer",
+    "year",
+    "zip_code",
+)
 async def find_a_plan(request):
     """Search indexed plans using normalized request criteria."""
-    args = request.args
-    # Explicit access keeps route/query introspection in sync with OpenAPI.
-    args.get("page")
-    args.get("limit")
-    age_raw = args.get("age")
-    rating_area = args.get("rating_area")
-    zip_code = (args.get("zip_code") or "").strip()
-    year_raw = args.get("year")
-    order = (args.get("order") or "asc").lower()
-    order_by = (args.get("order_by") or "plan_id").lower()
-    issuer_id_raw = args.get("issuer_id")
-    plan_id_filter = (args.get("plan_id") or "").strip()
-    query_text = (args.get("q") or "").strip()
-    state = (args.get("state") or "").strip().upper()
-    args.get("network_state")
-    args.get("network_state_mode")
-    args.get("network_state_scope")
-    args.get("tobacco")
-    args.get("exclude_issuer_ids")
-    args.get("top_plans_per_issuer")
-    args.get("per_issuer_limit")
-    network_states, network_state_mode, network_state_scope = parse_plan_network_state_params(args)
-    search_extras = parse_find_plan_extras(args, parse_bool=_parse_bool, get_list_param=_get_list_param)
-
-    boolean_filter_by_name = {
-        "has_adult_dental": _parse_bool(args.get("has_adult_dental"), "has_adult_dental"),
-        "has_child_dental": _parse_bool(args.get("has_child_dental"), "has_child_dental"),
-        "has_adult_vision": _parse_bool(args.get("has_adult_vision"), "has_adult_vision"),
-        "has_child_vision": _parse_bool(args.get("has_child_vision"), "has_child_vision"),
-        "telehealth_supported": _parse_bool(args.get("telehealth_supported"), "telehealth_supported"),
-        "is_hsa": _parse_bool(args.get("is_hsa"), "is_hsa"),
-        "is_dental_only": _parse_bool(args.get("is_dental_only"), "is_dental_only"),
-        "is_catastrophic": _parse_bool(args.get("is_catastrophic"), "is_catastrophic"),
-        "is_on_exchange": _parse_bool(args.get("is_on_exchange"), "is_on_exchange"),
-        "is_off_exchange": _parse_bool(args.get("is_off_exchange"), "is_off_exchange"),
-    }
-
-    deductible_min = _parse_float(args.get("deductible_min"), "deductible_min")
-    deductible_max = _parse_float(args.get("deductible_max"), "deductible_max")
-    moop_min = _parse_float(args.get("moop_min"), "moop_min")
-    moop_max = _parse_float(args.get("moop_max"), "moop_max")
-    premium_min = _parse_float(args.get("premium_min"), "premium_min")
-    premium_max = _parse_float(args.get("premium_max"), "premium_max")
-    plan_types = [plan_type.upper() for plan_type in _get_list_param(args, "plan_types")]
-    metal_levels = _get_list_param(args, "metal_levels")
-    csr_variations = _get_list_param(args, "csr_variations")
-
-    pagination = parse_pagination(
-        args,
-        default_limit=100,
-        max_limit=200,
-        default_page=1,
-        allow_offset=True,
-        allow_start=True,
-        allow_page_size=True,
-    )
-    limit = pagination.limit
-    page = pagination.page
-    offset = pagination.offset
-    include_facets = parse_bool_alias(
-        args,
-        "include_facets",
-        "include_aggregations",
-        default=True,
-    )
-
-    year = parse_bounded_int(year_raw, "year", min_value=MIN_VALID_YEAR, max_value=MAX_VALID_YEAR) if year_raw else None
-    age = parse_bounded_int(age_raw, "age", min_value=MIN_VALID_AGE, max_value=MAX_VALID_AGE) if age_raw else None
-    issuer_id = (
-        parse_bounded_int(issuer_id_raw, "issuer_id", min_value=1, max_value=MAX_INT32) if issuer_id_raw else None
-    )
-    requested_issuer_ids = [
-        parse_bounded_int(
-            issuer_id_value,
-            "issuer_ids",
-            min_value=1,
-            max_value=MAX_INT32,
-            error_message="issuer_ids must be integers",
-        )
-        for issuer_id_value in _get_list_param(args, "issuer_ids")
-    ]
-
-    if state and len(state) != 2:
-        raise sanic.exceptions.BadRequest("state must be a 2-letter code")
-
-    session = _get_session(request)
-
-    filters_by_name: Dict[str, Any] = {}
-    warnings: List[Dict[str, str]] = []
-    facets_by_category = _empty_facets() if include_facets else {}
-
-    plan_filters = []
-    summary_filters = []
-
-    if state:
-        plan_filters.append(plan_table.c.state == state)
-        _append_filter(filters_by_name, "state", state)
-
-    if network_states:
-        _append_filter(filters_by_name, "network_state", list(network_states))
-        _append_filter(filters_by_name, "network_state_mode", network_state_mode)
-        _append_filter(filters_by_name, "network_state_scope", network_state_scope)
-        try:
-            plan_filters.append(
-                await resolve_plan_network_state_clause(
-                    session,
-                    states=network_states,
-                    state_mode=network_state_mode,
-                    state_scope=network_state_scope,
-                    plan_table=plan_table,
-                    plan_network_tier_table=plan_network_tier_table,
-                )
-            )
-        except PlanNetworkStatsUnavailable as exc:
-            raise sanic.exceptions.ServiceUnavailable(
-                "Precomputed network statistics are unavailable for the current serving generation."
-            ) from exc
-
-    if year is not None:
-        plan_filters.append(plan_table.c.year == year)
-        _append_filter(filters_by_name, "year", year)
-
-    issuer_filters = []
-    if issuer_id is not None:
-        issuer_filters.append(issuer_id)
-    issuer_filters.extend(requested_issuer_ids)
-    issuer_filters = sorted(set(issuer_filters))
-    if issuer_filters:
-        plan_filters.append(any_int_filter(plan_table.c.issuer_id, issuer_filters, "issuer_ids"))
-        if len(issuer_filters) == 1:
-            _append_filter(filters_by_name, "issuer_id", issuer_filters[0])
-        else:
-            _append_filter(filters_by_name, "issuer_ids", issuer_filters)
-
-    if search_extras.exclude_issuer_ids:
-        plan_filters.append(
-            or_(
-                plan_table.c.issuer_id.is_(None),
-                ~any_int_filter(plan_table.c.issuer_id, search_extras.exclude_issuer_ids, "exclude_issuer_ids"),
-            )
-        )
-        _append_filter(filters_by_name, "exclude_issuer_ids", search_extras.exclude_issuer_ids)
-    if search_extras.has_tobacco_param:
-        _append_filter(filters_by_name, "tobacco", search_extras.is_tobacco)
-    if search_extras.top_plans_per_issuer is not None:
-        _append_filter(filters_by_name, "top_plans_per_issuer", search_extras.top_plans_per_issuer)
-
-    if plan_id_filter:
-        plan_filters.append(plan_table.c.plan_id.ilike(f"%{plan_id_filter}%"))
-        _append_filter(filters_by_name, "plan_id", plan_id_filter)
-
-    if query_text:
-        plan_filters.append(build_plan_query_text_clause(plan_table, issuer_table, query_text))
-        _append_filter(filters_by_name, "q", query_text)
-
-    zip_states: list[str] = []
-    zip_rating_areas_by_state: dict[str, list[str]] = {}
-    if zip_code:
-        _append_filter(filters_by_name, "zip_code", zip_code)
-        zip_states = await _states_for_zip(session, zip_code)
-        if not zip_states:
-            warnings.append({"code": "zip_not_found", "message": f"Could not resolve states for ZIP '{zip_code}'"})
-            return response.json(
-                build_find_plan_response_body(
-                    total=0,
-                    pagination=(page, limit, offset),
-                    results=[],
-                    issuers=[],
-                    facets=facets_by_category,
-                    applied_filters=filters_by_name,
-                    warnings=warnings,
-                    resolved_areas=[],
-                ),
-                default=str,
-            )
-        plan_filters.append(any_string_filter(plan_table.c.state, zip_states, "zip_states"))
-        if not rating_area:
-            target_zip_states = [state] if state else zip_states
-            zip_rating_areas_by_state = await _rating_areas_for_zip(session, zip_code, target_zip_states)
-            missing_ra_states = [st for st in target_zip_states if not zip_rating_areas_by_state.get(st)]
-            if missing_ra_states:
-                warnings.append(
-                    {
-                        "code": "rating_area_fallback",
-                        "message": f"Could not resolve a specific rating area for ZIP '{zip_code}'; returning state-level plans.",
-                    }
-                )
-
-    if rating_area:
-        _append_filter(filters_by_name, "rating_area", rating_area)
-    if age is not None:
-        _append_filter(filters_by_name, "age", age)
-    _append_filter(filters_by_name, "limit", limit)
-    _append_filter(filters_by_name, "page", page)
-    _append_filter(filters_by_name, "offset", offset)
-    _append_filter(filters_by_name, "include_facets", include_facets)
-    _append_filter(filters_by_name, "order", order)
-    _append_filter(filters_by_name, "order_by", order_by)
-
-    explicit_price_filter = bool(age is not None or rating_area)
-    if explicit_price_filter or zip_rating_areas_by_state:
-        base_price_clauses = [
-            plan_prices_table.c.plan_id == plan_table.c.plan_id,
-            plan_prices_table.c.year == plan_table.c.year,
-        ]
-        price_conditions = list(base_price_clauses)
-        if rating_area:
-            price_conditions.append(plan_prices_table.c.rating_area_id == rating_area)
-        elif zip_rating_areas_by_state:
-            price_conditions.append(
-                _paired_rating_area_clause(
-                    plan_table.c.state, zip_rating_areas_by_state, "zip_ra", all_states=zip_states
-                )
-            )
-        if age is not None:
-            price_conditions.append(effective_age_band_clause(plan_prices_table, age))
-        local_price_exists = select(plan_prices_table.c.plan_id).where(and_(*price_conditions)).exists()
-        if explicit_price_filter:
-            plan_filters.append(local_price_exists)
-        else:
-            any_price_exists = select(plan_prices_table.c.plan_id).where(and_(*base_price_clauses)).exists()
-            plan_filters.append(or_(local_price_exists, ~any_price_exists))
-
-    price_scope = LocalPriceScope(
-        rating_area=rating_area,
-        zip_rating_areas_by_state=zip_rating_areas_by_state or None,
-        zip_states=zip_states or None,
-        age=age,
-        state=state or None,
-        year=year,
-        is_tobacco=search_extras.is_tobacco,
-    )
-    wants_local_price_cte = (price_scope.has_local_scope or search_extras.is_tobacco) and (
-        premium_min is not None or premium_max is not None or order_by in {"premium_min", "premium_max"}
-    )
-    has_narrow_scope = bool(state or zip_states or rating_area or issuer_filters or plan_id_filter)
-
-    for key, filter_value in boolean_filter_by_name.items():
-        if filter_value is None:
-            continue
-        column = SUMMARY_BOOLEAN_COLUMNS.get(key)
-        if column is None:
-            continue
-        summary_filters.append(column.is_(True) if filter_value else column.is_(False))
-        _append_filter(filters_by_name, key, filter_value)
-
-    if deductible_min is not None:
-        summary_filters.append(plan_search_summary_table.c.deductible_inn_individual >= deductible_min)
-        _append_filter(filters_by_name, "deductible_min", deductible_min)
-    if deductible_max is not None:
-        summary_filters.append(plan_search_summary_table.c.deductible_inn_individual <= deductible_max)
-        _append_filter(filters_by_name, "deductible_max", deductible_max)
-    if moop_min is not None:
-        summary_filters.append(plan_search_summary_table.c.moop_inn_individual >= moop_min)
-        _append_filter(filters_by_name, "moop_min", moop_min)
-    if moop_max is not None:
-        summary_filters.append(plan_search_summary_table.c.moop_inn_individual <= moop_max)
-        _append_filter(filters_by_name, "moop_max", moop_max)
-    if premium_min is not None:
-        _append_filter(filters_by_name, "premium_min", premium_min)
-    if premium_max is not None:
-        _append_filter(filters_by_name, "premium_max", premium_max)
-    if plan_types:
-        summary_filters.append(any_string_filter(plan_search_summary_table.c.plan_type, plan_types, "plan_types"))
-        _append_filter(filters_by_name, "plan_types", plan_types)
-    if metal_levels:
-        lowered_levels = [metal_level.lower() for metal_level in metal_levels]
-        summary_filters.append(
-            any_string_filter(func.lower(plan_search_summary_table.c.metal_level), lowered_levels, "metal_levels")
-        )
-        _append_filter(filters_by_name, "metal_levels", metal_levels)
-    if csr_variations:
-        normalized_csr_values = [csr_variation.lower() for csr_variation in csr_variations]
-        summary_filters.append(
-            any_string_filter(
-                func.lower(plan_search_summary_table.c.csr_variation), normalized_csr_values, "csr_variations"
-            )
-        )
-        _append_filter(filters_by_name, "csr_variations", csr_variations)
-
-    filtered_plans, local_price_cte, scope_warnings = build_plan_search_ctes(
-        PlanSearchCteInputs(
-            plan_table=plan_table,
-            summary_table=plan_search_summary_table,
-            plan_prices_table=plan_prices_table,
-            plan_filters=plan_filters,
-            summary_filters=summary_filters,
-            price_scope=price_scope,
-            wants_local_price_cte=wants_local_price_cte,
-            has_narrow_scope=has_narrow_scope,
-            premium_min=premium_min,
-            premium_max=premium_max,
-            paired_rating_area_clause=_paired_rating_area_clause,
-        )
-    )
-    warnings.extend(scope_warnings)
-    order_expression, secondary_order = build_plan_order_expressions(
-        order_by=order_by,
-        order=order,
-        plan_table=plan_table,
-        summary_table=plan_search_summary_table,
-        local_price_cte=local_price_cte,
-    )
-    if search_extras.top_plans_per_issuer is not None:
-        filtered_plans = build_per_issuer_ranked_cte(
-            filtered_plans,
-            plan_table=plan_table,
-            summary_table=plan_search_summary_table,
-            local_price_cte=local_price_cte,
-            primary_order=order_expression,
-            secondary_order=secondary_order,
-            top_plans_per_issuer=search_extras.top_plans_per_issuer,
-        )
-
-    total_result = await session.execute(select(func.count()).select_from(filtered_plans))
-    total = _result_scalar(total_result) or 0
-    if include_facets and total > 0:
-        facets_by_category = await _compute_facets(session, filtered_plans)
-    elif not include_facets:
-        facets_by_category = {}
-
-    select_columns = [
-        plan_table,
-        *[plan_search_summary_table.c[field_name] for field_name in FIND_PLAN_SUMMARY_FIELD_NAMES],
-        plan_search_summary_table.c.attributes,
-        plan_search_summary_table.c.plan_benefits,
-    ]
-
-    from_clause = plan_table.join(
-        filtered_plans,
-        and_(plan_table.c.plan_id == filtered_plans.c.plan_id, plan_table.c.year == filtered_plans.c.year),
-    ).join(
-        plan_search_summary_table,
-        and_(
-            plan_search_summary_table.c.plan_id == filtered_plans.c.plan_id,
-            plan_search_summary_table.c.year == filtered_plans.c.year,
-        ),
-    )
-    if local_price_cte is not None:
-        from_clause = from_clause.outerjoin(
-            local_price_cte,
-            and_(
-                local_price_cte.c.plan_id == filtered_plans.c.plan_id,
-                local_price_cte.c.year == filtered_plans.c.year,
-            ),
-        )
-
-    data_stmt = select(*select_columns).select_from(from_clause)
-    data_stmt = data_stmt.order_by(order_expression, *secondary_order).offset(offset).limit(limit)
-    data_result = await session.execute(data_stmt)
-    plans_rows = _result_rows(data_result)
-    plan_results, plan_keys, result_lookup = hydrate_find_plan_rows(
-        plans_rows,
-        row_to_dict=_row_to_dict,
-        normalize_attributes=_normalize_attribute_map,
-        summary_attributes_to_dict=_summary_attributes_to_dict,
-        summary_benefits_to_dict=_summary_benefits_to_dict,
-    )
-
-    resolved_areas = (
-        resolved_rating_area_list(rating_area, zip_rating_areas_by_state) if (zip_code or rating_area) else None
-    )
-    if not plan_results:
-        return response.json(
-            build_find_plan_response_body(
-                total=total,
-                pagination=(page, limit, offset),
-                results=[],
-                issuers=[],
-                facets=facets_by_category,
-                applied_filters=filters_by_name,
-                warnings=warnings,
-                resolved_areas=resolved_areas,
-            ),
-            default=str,
-        )
-
-    plan_ids = sorted({key[0] for key in plan_keys})
-    plan_years = sorted({key[1] for key in plan_keys})
-
-    price_bounds_by_plan = {}
-    if plan_ids:
-        price_stmt = select(plan_prices_table).where(
-            any_string_filter(plan_prices_table.c.plan_id, plan_ids, "plan_ids")
-        )
-        if plan_years:
-            price_stmt = price_stmt.where(any_int_filter(plan_prices_table.c.year, plan_years, "plan_years"))
-        if rating_area:
-            price_stmt = price_stmt.where(plan_prices_table.c.rating_area_id == rating_area)
-        elif zip_rating_areas_by_state:
-            price_stmt = price_stmt.where(
-                _paired_rating_area_clause(
-                    plan_prices_table.c.state, zip_rating_areas_by_state, "price_zip_ra", all_states=zip_states
-                )
-            )
-        if age is not None:
-            price_stmt = price_stmt.where(effective_age_band_clause(plan_prices_table, age))
-        if state:
-            price_stmt = price_stmt.where(plan_prices_table.c.state == state)
-        price_result = await session.execute(price_stmt)
-        price_bounds_by_plan = _collect_price_bounds(price_result, is_tobacco=search_extras.is_tobacco, age=age)
-
-    apply_scoped_price_bounds(result_lookup, price_bounds_by_plan, scope=price_scope)
-
-    issuer_join = plan_table.join(
-        filtered_plans,
-        and_(plan_table.c.plan_id == filtered_plans.c.plan_id, plan_table.c.year == filtered_plans.c.year),
-    ).join(
-        issuer_table,
-        issuer_table.c.issuer_id == plan_table.c.issuer_id,
-        isouter=True,
-    )
-    issuer_stmt = select(
-        plan_table.c.issuer_id.label("issuer_id"),
-        func.max(issuer_table.c.issuer_name).label("issuer_name"),
-        func.count().label("plan_count"),
-    ).select_from(issuer_join)
-    issuer_stmt = issuer_stmt.group_by(plan_table.c.issuer_id).order_by(func.count().desc(), plan_table.c.issuer_id)
-    issuer_result = await session.execute(issuer_stmt)
-    issuers = []
-    for issuer_row in _result_rows(issuer_result):
-        row_dict = _row_to_dict(issuer_row)
-        issuers.append(
-            {
-                "issuer_id": row_dict.get("issuer_id"),
-                "issuer_name": row_dict.get("issuer_name"),
-                "plan_count": row_dict.get("plan_count"),
-            }
-        )
-
-    return response.json(
-        build_find_plan_response_body(
-            total=total,
-            pagination=(page, limit, offset),
-            results=plan_results,
-            issuers=issuers,
-            facets=facets_by_category,
-            applied_filters=filters_by_name,
-            warnings=warnings,
-            resolved_areas=resolved_areas,
-        ),
-        default=str,
-    )
+    return await run_find_a_plan(request)
 
 
 @blueprint.get("/price/<plan_id>", name="get_price_plan_by_plan_id")
@@ -1448,7 +732,7 @@ async def get_price_plans_bulk(request):
     )
 
 
-def _fallback_issuer_name_from_attributes(attributes: Any) -> Optional[str]:
+def _fallback_issuer_name_from_attributes(attributes: Any) -> str | None:
     if not isinstance(attributes, dict):
         return None
     marketing_attr = attributes.get("IssuerMarketPlaceMarketingName")
@@ -1470,236 +754,4 @@ def _path_plan_year(year):
 @blueprint.get("/id/<plan_id>/<year>/<variant>", name="get_plan_variant_by_plan_id_and_year")
 async def get_plan(request, plan_id, year=None, variant=None):
     """Return one plan version and its indexed attributes."""
-    session = _get_session(request)
-
-    stmt = select(plan_table).where(plan_table.c.plan_id == plan_id)
-    if year:
-        stmt = stmt.where(plan_table.c.year == _path_plan_year(year))
-    stmt = stmt.limit(1)
-
-    plan_result = await session.execute(stmt)
-    plan_row = plan_result.first()
-    if not plan_row:
-        raise sanic.exceptions.NotFound
-
-    plan_data = _row_to_dict(plan_row)
-    plan_data.setdefault("network_checksum", {})
-
-    network_stmt = select(
-        plan_network_tier_table.c.checksum_network,
-        plan_network_tier_table.c.network_tier,
-    ).where(
-        and_(
-            plan_network_tier_table.c.plan_id == plan_data.get("plan_id"),
-            plan_network_tier_table.c.year == plan_data.get("year"),
-        )
-    )
-    network_result = await session.execute(network_stmt)
-    for checksum, tier in _result_rows(network_result):
-        plan_data.setdefault("network_checksum", {})[str(checksum)] = tier
-
-    issuer_stmt = select(issuer_table.c.issuer_name).where(issuer_table.c.issuer_id == plan_data.get("issuer_id"))
-    issuer_result = await session.execute(issuer_stmt)
-    plan_data["issuer_name"] = _result_scalar(issuer_result)
-
-    formulary_stmt = select(plan_formulary_table).where(
-        and_(
-            plan_formulary_table.c.plan_id == plan_id,
-            plan_formulary_table.c.year == plan_data.get("year"),
-        )
-    )
-    formulary_result = await session.execute(formulary_stmt)
-    plan_data["formulary"] = [_row_to_dict(formulary_row) for formulary_row in _result_rows(formulary_result)]
-
-    drug_count_stmt = select(func.coalesce(plan_drug_stats_table.c.total_drugs, 0)).where(
-        plan_drug_stats_table.c.plan_id == plan_id
-    )
-    drug_count_result = await session.execute(drug_count_stmt)
-    plan_data["formulary_drug_count"] = int(_result_scalar(drug_count_result) or 0)
-    plan_data["formulary_has_drug_data"] = bool(plan_data["formulary_drug_count"])
-    plan_data["formulary_uri"] = f"{plan_id}/{plan_data.get('year')}"
-
-    if not year:
-        return response.json(plan_data, default=str)
-
-    variant_stmt = (
-        select(plan_attributes_table.c.full_plan_id)
-        .where(
-            and_(
-                plan_attributes_table.c.plan_id == plan_id,
-                plan_attributes_table.c.year == int(year),
-            )
-        )
-        .order_by(plan_attributes_table.c.full_plan_id.asc())
-    )
-
-    variant_result = await session.execute(variant_stmt)
-
-    variants = _unique_plan_variants(
-        [
-            variant_row[0] if isinstance(variant_row, (list, tuple)) else variant_row
-            for variant_row in _result_rows(variant_result)
-        ]
-    )
-
-    plan_data["attributes"] = {}
-    plan_data["plan_benefits"] = {}
-
-    def _normalize_single(value):
-        cleaned = _unique_plan_variants([value])
-        return cleaned[0] if cleaned else None
-
-    plan_attr_stmt = union_all(
-        select(plan_attributes_table).where(
-            and_(
-                plan_attributes_table.c.year == int(year),
-                plan_attributes_table.c.plan_id == plan_id,
-            )
-        ),
-        select(plan_attributes_table).where(
-            and_(
-                plan_attributes_table.c.year == int(year),
-                plan_attributes_table.c.full_plan_id.like(f"{plan_id}%"),
-                plan_attributes_table.c.plan_id.is_distinct_from(plan_id),
-            )
-        ),
-    )
-    plan_attr_result = await session.execute(plan_attr_stmt)
-    for attribute_row in _result_rows(plan_attr_result):
-        row_dict = _row_to_dict(attribute_row)
-        full_id = _normalize_single(row_dict.get("full_plan_id"))
-        if full_id and full_id not in variants:
-            variants.append(full_id)
-        name = row_dict.get("attr_name")
-        if name:
-            attribute_dict = {"attr_value": row_dict.get("attr_value")}
-            if name in attributes_labels:
-                attribute_dict["human_attr_name"] = attributes_labels[name]
-            plan_data["attributes"][name] = attribute_dict
-
-    plan_benefit_stmt = union_all(
-        select(plan_benefits_table).where(
-            and_(
-                plan_benefits_table.c.year == int(year),
-                plan_benefits_table.c.plan_id == plan_id,
-            )
-        ),
-        select(plan_benefits_table).where(
-            and_(
-                plan_benefits_table.c.year == int(year),
-                _pattern_prefix_predicate(plan_benefits_table.c.full_plan_id, plan_id),
-                plan_benefits_table.c.plan_id.is_distinct_from(plan_id),
-            )
-        ),
-    )
-    plan_benefit_result = await session.execute(plan_benefit_stmt)
-    prefetched_benefits_by_variant: dict[str, list[tuple[Any, dict[str, Any]]]] = {}
-
-    for benefit_row in _result_rows(plan_benefit_result):
-        row_dict = _row_to_dict(benefit_row)
-        raw_full_id = row_dict.get("full_plan_id")
-        full_id = _normalize_single(raw_full_id)
-        if full_id and full_id not in variants:
-            variants.append(full_id)
-        name = row_dict.get("benefit_name")
-        if name or isinstance(raw_full_id, str):
-            benefit_entry = _format_benefit_entry(row_dict)
-            if isinstance(raw_full_id, str):
-                prefetched_benefits_by_variant.setdefault(raw_full_id, []).append((name, benefit_entry))
-            if name:
-                plan_data["plan_benefits"][name] = benefit_entry
-
-    if not variants:
-        fallback_stmt = (
-            select(plan_attributes_table.c.full_plan_id)
-            .where(
-                and_(
-                    plan_attributes_table.c.full_plan_id.like(f"{plan_id}%"),
-                    plan_attributes_table.c.year == int(year),
-                )
-            )
-            .order_by(plan_attributes_table.c.full_plan_id.asc())
-        )
-        fallback_result = await session.execute(fallback_stmt)
-        variants = _unique_plan_variants(
-            [
-                fallback_row[0] if isinstance(fallback_row, (list, tuple)) else fallback_row
-                for fallback_row in _result_rows(fallback_result)
-            ]
-        )
-
-    variants = _unique_plan_variants(variants)
-    plan_data["variants"] = variants
-
-    active_variant = _normalize_single(variant) if variant else (variants[0] if variants else None)
-    if variant and (active_variant not in variants):
-        raise sanic.exceptions.NotFound
-
-    plan_data["active_variant"] = active_variant
-    plan_data["variant_attributes"] = {}
-    plan_data["variant_benefits"] = {}
-
-    if active_variant:
-        attr_stmt = select(plan_attributes_table).where(
-            and_(
-                plan_attributes_table.c.full_plan_id == active_variant,
-                plan_attributes_table.c.year == int(year),
-            )
-        )
-        attr_result = await session.execute(attr_stmt)
-        for attribute_row in _result_rows(attr_result):
-            row_dict = _row_to_dict(attribute_row)
-            name = row_dict.get("attr_name")
-            attribute_dict = {"attr_value": row_dict.get("attr_value")}
-            if name in attributes_labels:
-                attribute_dict["human_attr_name"] = attributes_labels[name]
-            plan_data["variant_attributes"][name] = attribute_dict
-            if name not in plan_data["attributes"]:
-                plan_data["attributes"][name] = attribute_dict
-
-        is_variant_prefetched = active_variant in prefetched_benefits_by_variant or (
-            isinstance(session, AsyncSession)
-            and _prefix_range_bounds(plan_id) is not None
-            and active_variant.startswith(plan_id)
-        )
-        if is_variant_prefetched:
-            for name, benefit_entry in prefetched_benefits_by_variant.get(active_variant, ()):
-                entry_copy = benefit_entry.copy()
-                plan_data["variant_benefits"][name] = entry_copy
-                if name not in plan_data["plan_benefits"]:
-                    plan_data["plan_benefits"][name] = entry_copy
-        else:
-            benefit_stmt = select(plan_benefits_table).where(
-                and_(
-                    plan_benefits_table.c.full_plan_id == active_variant,
-                    plan_benefits_table.c.year == int(year),
-                )
-            )
-            benefit_result = await session.execute(benefit_stmt)
-            for benefit_row in _result_rows(benefit_result):
-                row_dict = _row_to_dict(benefit_row)
-                name = row_dict.get("benefit_name")
-                benefit_entry = _format_benefit_entry(row_dict)
-                plan_data["variant_benefits"][name] = benefit_entry
-                if name not in plan_data["plan_benefits"]:
-                    plan_data["plan_benefits"][name] = benefit_entry
-    if active_variant and not plan_data["variant_attributes"] and plan_data["attributes"]:
-        plan_data["variant_attributes"] = {
-            attribute_name: dict(attribute_values)
-            for attribute_name, attribute_values in plan_data["attributes"].items()
-        }
-    if active_variant and not plan_data["variant_benefits"] and plan_data["plan_benefits"]:
-        plan_data["variant_benefits"] = {
-            benefit_name: dict(benefit_values) for benefit_name, benefit_values in plan_data["plan_benefits"].items()
-        }
-
-    plan_data["attributes"] = _normalize_attribute_map(plan_data.get("attributes"))
-    plan_data["variant_attributes"] = _normalize_attribute_map(plan_data.get("variant_attributes"))
-    if not plan_data.get("issuer_name"):
-        fallback_issuer_name = _fallback_issuer_name_from_attributes(
-            plan_data.get("variant_attributes")
-        ) or _fallback_issuer_name_from_attributes(plan_data.get("attributes"))
-        if fallback_issuer_name:
-            plan_data["issuer_name"] = fallback_issuer_name
-
-    return response.json(plan_data, default=str)
+    return await run_get_plan(request, plan_id, year=year, variant=variant)

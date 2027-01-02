@@ -221,50 +221,64 @@ async def get_pharmacy_license_coverage(request):
     )
 
 
-@blueprint.get("/pharmacies/<npi>")
-async def get_pharmacy_license_by_npi(request, npi):
-    """Return current and historical pharmacy licenses for an NPI."""
-    session = _get_session(request)
-    parsed_npi = _parse_npi(npi)
-    min_address_sources = parse_min_address_sources(request.args)
-    as_of = _parse_date_param(request.args.get("as_of"), "as_of") or datetime.date.today()
-    include_history = _is_boolean_parameter_enabled(request.args.get("include_history"), default=True)
-    history_limit = _parse_int_param(request.args.get("history_limit"), "history_limit") or 50
-    history_limit = max(1, min(history_limit, MAX_HISTORY_LIMIT))
+def _isoformat_or_none(temporal_value: Any) -> str | None:
+    return temporal_value.isoformat() if temporal_value else None
 
-    if not await _is_table_available(session, PharmacyLicenseRecord.__tablename__):
-        return response.json(
-            {
-                "npi": parsed_npi,
-                "as_of": as_of.isoformat(),
-                "summary": {
-                    "total_licenses": 0,
-                    "active_license_count": 0,
-                    "active_states": [],
-                    "disciplinary_flag_any": False,
-                    "latest_verified_at": None,
-                },
-                "licenses": [],
-                "history": [],
-            }
-        )
 
-    table = PharmacyLicenseRecord.__table__
-    license_rows = (
-        await session.execute(
-            select(table)
-            .where(table.c.npi == parsed_npi)
-            .where(
-                *(
-                    [await _license_address_source_filter(session, table, min_address_sources)]
-                    if min_address_sources
-                    else []
-                )
-            )
-            .order_by(table.c.state_code.asc(), table.c.license_number.asc())
-        )
-    ).all()
+def _empty_npi_license_payload(parsed_npi: int, as_of: datetime.date) -> dict[str, Any]:
+    return {
+        "npi": parsed_npi,
+        "as_of": as_of.isoformat(),
+        "summary": {
+            "total_licenses": 0,
+            "active_license_count": 0,
+            "active_states": [],
+            "disciplinary_flag_any": False,
+            "latest_verified_at": None,
+        },
+        "licenses": [],
+        "history": [],
+    }
 
+
+def _serialize_license_entry(mapping: Any, *, is_active: bool) -> dict[str, Any]:
+    return {
+        "state_code": mapping.get("state_code"),
+        "state_name": mapping.get("state_name"),
+        "board_url": mapping.get("board_url"),
+        "source_url": mapping.get("source_url"),
+        "license_number": mapping.get("license_number"),
+        "license_type": mapping.get("license_type"),
+        "license_status": str(mapping.get("license_status") or "unknown").lower(),
+        "source_status_raw": mapping.get("source_status_raw"),
+        "license_issue_date": _isoformat_or_none(mapping.get("license_issue_date")),
+        "license_effective_date": _isoformat_or_none(mapping.get("license_effective_date")),
+        "license_expiration_date": _isoformat_or_none(mapping.get("license_expiration_date")),
+        "last_renewal_date": _isoformat_or_none(mapping.get("last_renewal_date")),
+        "disciplinary_flag": bool(mapping.get("disciplinary_flag")),
+        "disciplinary_summary": mapping.get("disciplinary_summary"),
+        "disciplinary_action_date": _isoformat_or_none(mapping.get("disciplinary_action_date")),
+        "entity_name": mapping.get("entity_name"),
+        "dba_name": mapping.get("dba_name"),
+        "address_line1": mapping.get("address_line1"),
+        "address_line2": mapping.get("address_line2"),
+        "city": mapping.get("city"),
+        "state": mapping.get("state"),
+        "zip_code": mapping.get("zip_code"),
+        "phone_number": mapping.get("phone_number"),
+        "source_record_id": mapping.get("source_record_id"),
+        "last_snapshot_id": mapping.get("last_snapshot_id"),
+        "first_seen_at": _isoformat_or_none(mapping.get("first_seen_at")),
+        "last_seen_at": _isoformat_or_none(mapping.get("last_seen_at")),
+        "last_verified_at": _isoformat_or_none(mapping.get("last_verified_at")),
+        "active_as_of": is_active,
+    }
+
+
+def _summarize_pharmacy_licenses(
+    license_rows: list[Any],
+    as_of: datetime.date,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     licenses: list[dict[str, Any]] = []
     active_states: set[str] = set()
     active_license_count = 0
@@ -287,89 +301,82 @@ async def get_pharmacy_license_by_npi(request, npi):
         if verified_at and (latest_verified is None or verified_at > latest_verified):
             latest_verified = verified_at
 
-        licenses.append(
-            {
-                "state_code": mapping.get("state_code"),
-                "state_name": mapping.get("state_name"),
-                "board_url": mapping.get("board_url"),
-                "source_url": mapping.get("source_url"),
-                "license_number": mapping.get("license_number"),
-                "license_type": mapping.get("license_type"),
-                "license_status": str(mapping.get("license_status") or "unknown").lower(),
-                "source_status_raw": mapping.get("source_status_raw"),
-                "license_issue_date": mapping.get("license_issue_date").isoformat()
-                if mapping.get("license_issue_date")
-                else None,
-                "license_effective_date": mapping.get("license_effective_date").isoformat()
-                if mapping.get("license_effective_date")
-                else None,
-                "license_expiration_date": exp_date.isoformat() if exp_date else None,
-                "last_renewal_date": mapping.get("last_renewal_date").isoformat()
-                if mapping.get("last_renewal_date")
-                else None,
-                "disciplinary_flag": bool(mapping.get("disciplinary_flag")),
-                "disciplinary_summary": mapping.get("disciplinary_summary"),
-                "disciplinary_action_date": mapping.get("disciplinary_action_date").isoformat()
-                if mapping.get("disciplinary_action_date")
-                else None,
-                "entity_name": mapping.get("entity_name"),
-                "dba_name": mapping.get("dba_name"),
-                "address_line1": mapping.get("address_line1"),
-                "address_line2": mapping.get("address_line2"),
-                "city": mapping.get("city"),
-                "state": mapping.get("state"),
-                "zip_code": mapping.get("zip_code"),
-                "phone_number": mapping.get("phone_number"),
-                "source_record_id": mapping.get("source_record_id"),
-                "last_snapshot_id": mapping.get("last_snapshot_id"),
-                "first_seen_at": mapping.get("first_seen_at").isoformat() if mapping.get("first_seen_at") else None,
-                "last_seen_at": mapping.get("last_seen_at").isoformat() if mapping.get("last_seen_at") else None,
-                "last_verified_at": verified_at.isoformat() if verified_at else None,
-                "active_as_of": is_active,
-            }
-        )
+        licenses.append(_serialize_license_entry(mapping, is_active=is_active))
 
-    license_history_rows: list[dict[str, Any]] = []
-    if include_history and await _is_table_available(session, PharmacyLicenseRecordHistory.__tablename__):
-        hist_table = PharmacyLicenseRecordHistory.__table__
-        hist_rows = (
-            await session.execute(
-                select(hist_table)
-                .where(hist_table.c.npi == parsed_npi)
-                .order_by(hist_table.c.imported_at.desc().nullslast(), hist_table.c.history_id.desc())
-                .limit(history_limit)
-            )
-        ).all()
-        for history_row in hist_rows:
-            mapping = history_row._mapping
-            license_history_rows.append(
-                {
-                    "snapshot_id": mapping.get("snapshot_id"),
-                    "run_id": mapping.get("run_id"),
-                    "state_code": mapping.get("state_code"),
-                    "license_number": mapping.get("license_number"),
-                    "license_status": mapping.get("license_status"),
-                    "source_status_raw": mapping.get("source_status_raw"),
-                    "disciplinary_flag": bool(mapping.get("disciplinary_flag")),
-                    "disciplinary_summary": mapping.get("disciplinary_summary"),
-                    "license_expiration_date": mapping.get("license_expiration_date").isoformat()
-                    if mapping.get("license_expiration_date")
-                    else None,
-                    "imported_at": mapping.get("imported_at").isoformat() if mapping.get("imported_at") else None,
-                }
-            )
+    summary_by_field = {
+        "total_licenses": len(licenses),
+        "active_license_count": active_license_count,
+        "active_states": sorted(state for state in active_states if state),
+        "disciplinary_flag_any": has_disciplinary_flag,
+        "latest_verified_at": _isoformat_or_none(latest_verified),
+    }
+    return licenses, summary_by_field
+
+
+def _serialize_license_history_entry(mapping: Any) -> dict[str, Any]:
+    return {
+        "snapshot_id": mapping.get("snapshot_id"),
+        "run_id": mapping.get("run_id"),
+        "state_code": mapping.get("state_code"),
+        "license_number": mapping.get("license_number"),
+        "license_status": mapping.get("license_status"),
+        "source_status_raw": mapping.get("source_status_raw"),
+        "disciplinary_flag": bool(mapping.get("disciplinary_flag")),
+        "disciplinary_summary": mapping.get("disciplinary_summary"),
+        "license_expiration_date": _isoformat_or_none(mapping.get("license_expiration_date")),
+        "imported_at": _isoformat_or_none(mapping.get("imported_at")),
+    }
+
+
+async def _fetch_license_history(session, parsed_npi: int, history_limit: int) -> list[dict[str, Any]]:
+    if not await _is_table_available(session, PharmacyLicenseRecordHistory.__tablename__):
+        return []
+    hist_table = PharmacyLicenseRecordHistory.__table__
+    hist_rows = (
+        await session.execute(
+            select(hist_table)
+            .where(hist_table.c.npi == parsed_npi)
+            .order_by(hist_table.c.imported_at.desc().nullslast(), hist_table.c.history_id.desc())
+            .limit(history_limit)
+        )
+    ).all()
+    return [_serialize_license_history_entry(history_row._mapping) for history_row in hist_rows]
+
+
+@blueprint.get("/pharmacies/<npi>")
+async def get_pharmacy_license_by_npi(request, npi):
+    """Return current and historical pharmacy licenses for an NPI."""
+    session = _get_session(request)
+    parsed_npi = _parse_npi(npi)
+    min_address_sources = parse_min_address_sources(request.args)
+    as_of = _parse_date_param(request.args.get("as_of"), "as_of") or datetime.date.today()
+    include_history = _is_boolean_parameter_enabled(request.args.get("include_history"), default=True)
+    history_limit = _parse_int_param(request.args.get("history_limit"), "history_limit") or 50
+    history_limit = max(1, min(history_limit, MAX_HISTORY_LIMIT))
+
+    if not await _is_table_available(session, PharmacyLicenseRecord.__tablename__):
+        return response.json(_empty_npi_license_payload(parsed_npi, as_of))
+
+    table = PharmacyLicenseRecord.__table__
+    extra_filters = (
+        [await _license_address_source_filter(session, table, min_address_sources)] if min_address_sources else []
+    )
+    license_rows = (
+        await session.execute(
+            select(table)
+            .where(table.c.npi == parsed_npi)
+            .where(*extra_filters)
+            .order_by(table.c.state_code.asc(), table.c.license_number.asc())
+        )
+    ).all()
+    licenses, summary_by_field = _summarize_pharmacy_licenses(license_rows, as_of)
+    license_history_rows = await _fetch_license_history(session, parsed_npi, history_limit) if include_history else []
 
     return response.json(
         {
             "npi": parsed_npi,
             "as_of": as_of.isoformat(),
-            "summary": {
-                "total_licenses": len(licenses),
-                "active_license_count": active_license_count,
-                "active_states": sorted(state for state in active_states if state),
-                "disciplinary_flag_any": has_disciplinary_flag,
-                "latest_verified_at": latest_verified.isoformat() if latest_verified else None,
-            },
+            "summary": summary_by_field,
             "licenses": licenses,
             "history": license_history_rows,
         }
