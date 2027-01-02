@@ -2,6 +2,15 @@ use crate::custom_import_graph_projection::{
     projection_columns, projection_layout_bound, ColumnValue, ProjectionCollection,
     ProjectionInput, ProjectionLayout, ProjectionProfile, ProjectionRoot, QueryField,
 };
+use crate::custom_import_source::{source_value_bytes, MAX_SOURCE_INPUT_BYTES, MAX_SOURCE_ROWS};
+use crate::python_custom_import::{
+    bounded_scalar_text, source_cell_input, source_encoding_slot, source_identifier, source_index,
+    verification_integer, verification_tuple,
+};
+use crate::python_custom_import_graph::{graph_layout_input, graph_py_value};
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::types::{PyBool, PyBytes, PyList, PyString, PyTuple};
 
 fn projection_indices(
     value: &Bound<'_, PyAny>,
@@ -226,7 +235,7 @@ fn projection_column_output<'py>(
 }
 
 #[pyfunction]
-fn custom_import_graph_projection_columns_v1<'py>(
+pub(crate) fn custom_import_graph_projection_columns_v1<'py>(
     py: Python<'py>,
     layout: &Bound<'py, PyTuple>,
     roots: &Bound<'py, PyList>,
@@ -269,7 +278,9 @@ fn custom_import_graph_projection_columns_v1<'py>(
 #[cfg(test)]
 mod graph_projection_python_tests {
     use super::*;
+    use crate::python_api::ptg2_address_canon;
     use pyo3::ffi::c_str;
+    use pyo3::types::PyDict;
 
     #[test]
     fn projection_export_rejects_malformed_layouts_and_recovers() {

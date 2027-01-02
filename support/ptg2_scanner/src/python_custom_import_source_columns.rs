@@ -1,8 +1,21 @@
+use crate::custom_import_scalar::SCALAR_TYPES;
+use crate::custom_import_source::{
+    SourceLayout, MAX_SOURCE_FIELDS, MAX_SOURCE_INPUT_BYTES, MAX_SOURCE_OUTPUT_BYTES,
+    MAX_SOURCE_ROWS,
+};
 use crate::custom_import_source_columns::{
     outcome_bytes, prepare_column_row, validate_columns, Column, ColumnLayout, ColumnOutcome,
 };
+use crate::python_custom_import::{
+    bounded_scalar_text, source_document_pool, source_encoding_slot, source_identifier,
+    source_index, verification_integer,
+};
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::types::{PyBool, PyBytes, PyList, PyTuple};
+use rayon::prelude::*;
 
-fn column_exact_tuple<'py>(
+pub(crate) fn column_exact_tuple<'py>(
     value: &Bound<'py, PyAny>,
     size: Option<usize>,
 ) -> PyResult<Bound<'py, PyTuple>> {
@@ -16,14 +29,14 @@ fn column_exact_tuple<'py>(
     Ok(tuple.clone())
 }
 
-fn column_bool(value: &Bound<'_, PyAny>) -> PyResult<bool> {
+pub(crate) fn column_bool(value: &Bound<'_, PyAny>) -> PyResult<bool> {
     if !value.is_exact_instance_of::<PyBool>() {
         return Err(PyValueError::new_err("source column boolean differs"));
     }
     value.extract()
 }
 
-fn column_layout_input(value: &Bound<'_, PyTuple>) -> PyResult<ColumnLayout> {
+pub(crate) fn column_layout_input(value: &Bound<'_, PyTuple>) -> PyResult<ColumnLayout> {
     let value = column_exact_tuple(value.as_any(), Some(5))?;
     let child = column_bool(&value.get_item(0)?)?;
     let field_values = column_exact_tuple(&value.get_item(1)?, None)?;
@@ -94,7 +107,7 @@ fn column_layout_input(value: &Bound<'_, PyTuple>) -> PyResult<ColumnLayout> {
     })
 }
 
-fn column_bytes_len(value: &Bound<'_, PyAny>, nullable: bool) -> PyResult<usize> {
+pub(crate) fn column_bytes_len(value: &Bound<'_, PyAny>, nullable: bool) -> PyResult<usize> {
     if nullable && value.is_none() {
         return Ok(0);
     }
@@ -106,7 +119,10 @@ fn column_bytes_len(value: &Bound<'_, PyAny>, nullable: bool) -> PyResult<usize>
     Ok(value.cast::<PyBytes>()?.as_bytes().len())
 }
 
-fn column_bytes_copy(value: &Bound<'_, PyAny>, nullable: bool) -> PyResult<Option<Vec<u8>>> {
+pub(crate) fn column_bytes_copy(
+    value: &Bound<'_, PyAny>,
+    nullable: bool,
+) -> PyResult<Option<Vec<u8>>> {
     if nullable && value.is_none() {
         return Ok(None);
     }
@@ -115,7 +131,7 @@ fn column_bytes_copy(value: &Bound<'_, PyAny>, nullable: bool) -> PyResult<Optio
 
 /// One bounded immutable layout, never row buffers, results or an encoding slot.
 #[pyclass(frozen, module = "ptg2_address_canon", name = "_SourceColumnsPlan")]
-struct SourceColumnsPlan {
+pub(crate) struct SourceColumnsPlan {
     layout: ColumnLayout,
     input_bytes: usize,
 }
@@ -164,14 +180,14 @@ impl SourceColumnsPlan {
 }
 
 #[pyfunction]
-fn custom_import_source_columns_plan_v1(
+pub(crate) fn custom_import_source_columns_plan_v1(
     layout: &Bound<'_, PyTuple>,
 ) -> PyResult<SourceColumnsPlan> {
     SourceColumnsPlan::compile(layout)
 }
 
 #[pyfunction(signature = (layout, columns, page_byte_limit, include_preparation_bounds=false))]
-fn custom_import_source_columns_v1<'py>(
+pub(crate) fn custom_import_source_columns_v1<'py>(
     py: Python<'py>,
     layout: &Bound<'py, PyTuple>,
     columns: &Bound<'py, PyTuple>,

@@ -1,4 +1,21 @@
-fn load_aliases(path: &Path) -> io::Result<ActiveAliases> {
+use super::matching::{extract_bare_unit_candidates, match_pair, match_pair_with_bare};
+use super::types::{
+    build_override_archive_row, copy_fields, identity_precision, in_scope, invalid, ActiveAliases,
+    ArchiveRow, MarkerSet, MembershipInput, MembershipRow, PairMatch, PreferredPair, RawAddress,
+    RunConfig, SourceAssessment, StreetRelation,
+};
+use crate::address_canon::{address_evidence_features, decode_copy_field, AddressEvidenceFeatures};
+use crate::copy_format::{pg_text_copy_field, write_copy_fields};
+use crate::npi_identifier::{npi_validity, NpiValidity};
+use rayon::prelude::*;
+use sha2::{Digest, Sha256};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::path::Path;
+
+pub(super) fn load_aliases(path: &Path) -> io::Result<ActiveAliases> {
     let mut by_source = HashMap::new();
     let mut targets = HashSet::new();
     for line in BufReader::new(File::open(path)?).lines() {
@@ -17,7 +34,7 @@ fn load_aliases(path: &Path) -> io::Result<ActiveAliases> {
     Ok((by_source, targets))
 }
 
-fn decode_copy_cow(value: &str) -> Option<Cow<'_, str>> {
+pub(super) fn decode_copy_cow(value: &str) -> Option<Cow<'_, str>> {
     if !value.contains('\\') {
         Some(Cow::Borrowed(value))
     } else {
@@ -25,7 +42,7 @@ fn decode_copy_cow(value: &str) -> Option<Cow<'_, str>> {
     }
 }
 
-fn load_memberships(
+pub(super) fn load_memberships(
     path: &Path,
     rows: &[ArchiveRow],
     key_index: &HashMap<String, u32>,
@@ -98,7 +115,7 @@ fn load_memberships(
     })
 }
 
-fn topology_allows(
+pub(super) fn topology_allows(
     source: &ArchiveRow,
     target: &ArchiveRow,
     config: &RunConfig,
@@ -135,7 +152,7 @@ fn membership_groups(memberships: &[MembershipRow]) -> Vec<(usize, usize)> {
     groups
 }
 
-fn pair_matches(
+pub(super) fn pair_matches(
     rows: &[ArchiveRow],
     memberships: &[MembershipRow],
     config: &RunConfig,
@@ -215,7 +232,7 @@ fn pair_matches(
     )
 }
 
-fn raw_geo_index(rows: &[ArchiveRow]) -> HashMap<String, Vec<u32>> {
+pub(super) fn raw_geo_index(rows: &[ArchiveRow]) -> HashMap<String, Vec<u32>> {
     let mut groups: HashMap<String, Vec<u32>> = HashMap::new();
     for (index, row) in rows.iter().enumerate() {
         if !row.merged
@@ -227,7 +244,11 @@ fn raw_geo_index(rows: &[ArchiveRow]) -> HashMap<String, Vec<u32>> {
     groups
 }
 
-fn marker_set(rows: &[ArchiveRow], indexes: &[u32], completion: Option<&str>) -> MarkerSet {
+pub(super) fn marker_set(
+    rows: &[ArchiveRow],
+    indexes: &[u32],
+    completion: Option<&str>,
+) -> MarkerSet {
     let Some(completion) = completion else {
         return MarkerSet::default();
     };
@@ -259,7 +280,7 @@ fn marker_set(rows: &[ArchiveRow], indexes: &[u32], completion: Option<&str>) ->
     }
 }
 
-fn marker_conflict(source: &AddressEvidenceFeatures, markers: MarkerSet) -> bool {
+pub(super) fn marker_conflict(source: &AddressEvidenceFeatures, markers: MarkerSet) -> bool {
     !((markers.direction_count <= 1)
         && (markers.suffix_count <= 1)
         && (source.direction.is_none()
@@ -270,7 +291,7 @@ fn marker_conflict(source: &AddressEvidenceFeatures, markers: MarkerSet) -> bool
             || source.suffix.as_deref() == markers.suffix.as_deref()))
 }
 
-fn preferred_pairs(
+pub(super) fn preferred_pairs(
     rows: &[ArchiveRow],
     pair_matches: &[PairMatch],
     geo_index: &HashMap<String, Vec<u32>>,
@@ -371,7 +392,7 @@ fn preferred_pairs(
     (preferred, global_targets, global_pairs)
 }
 
-fn sha256_file(path: &Path) -> io::Result<String> {
+pub(super) fn sha256_file(path: &Path) -> io::Result<String> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
@@ -389,7 +410,7 @@ fn sha256_file(path: &Path) -> io::Result<String> {
         .collect())
 }
 
-fn write_candidates(
+pub(super) fn write_candidates(
     path: &Path,
     run_id: &str,
     rows: &[ArchiveRow],

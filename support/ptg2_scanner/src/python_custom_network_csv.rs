@@ -1,6 +1,10 @@
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::PyBytes;
+
 #[pyfunction]
 #[pyo3(signature = (input, max_rows=100_000))]
-fn parse_custom_network_csv(
+pub(crate) fn parse_custom_network_csv(
     py: Python<'_>,
     input: &[u8],
     max_rows: usize,

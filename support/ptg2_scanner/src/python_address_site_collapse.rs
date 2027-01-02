@@ -1,10 +1,17 @@
-type PySiteCollapseIdentityTuple = (usize, String, String, String, String, Vec<(String, String)>);
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::{PyBytes, PyDict, PyTuple};
 
-type PySiteCollapseMetricsTuple = (Option<i64>, bool, bool, u8, i64, i64, i64, i64, usize);
+pub(crate) type PySiteCollapseIdentityTuple =
+    (usize, String, String, String, String, Vec<(String, String)>);
 
-type PySiteCollapseRowTuple = (PySiteCollapseIdentityTuple, PySiteCollapseMetricsTuple);
+pub(crate) type PySiteCollapseMetricsTuple =
+    (Option<i64>, bool, bool, u8, i64, i64, i64, i64, usize);
 
-type PySiteCollapseGroupTuple = (Vec<PySiteCollapseRowTuple>, Vec<PySiteCollapseRowTuple>);
+pub(crate) type PySiteCollapseRowTuple = (PySiteCollapseIdentityTuple, PySiteCollapseMetricsTuple);
+
+pub(crate) type PySiteCollapseGroupTuple =
+    (Vec<PySiteCollapseRowTuple>, Vec<PySiteCollapseRowTuple>);
 
 fn row_from_py_tuple(
     (identity, metrics): PySiteCollapseRowTuple,
@@ -34,12 +41,12 @@ fn row_from_py_tuple(
 }
 
 #[pyfunction]
-fn address_site_collapse_version() -> &'static str {
+pub(crate) fn address_site_collapse_version() -> &'static str {
     crate::address_site_collapse::ADDRESS_SITE_COLLAPSE_VERSION
 }
 
 #[pyfunction]
-fn parse_unit_signature_v1(
+pub(crate) fn parse_unit_signature_v1(
     py: Python<'_>,
     first_line: &str,
     second_line: &str,
@@ -70,7 +77,7 @@ fn parse_unit_signature_v1(
 }
 
 #[pyfunction]
-fn plan_same_site_collapse_v1(
+pub(crate) fn plan_same_site_collapse_v1(
     py: Python<'_>,
     site_groups: Vec<PySiteCollapseGroupTuple>,
     allow_specificity_fold: bool,
@@ -102,7 +109,7 @@ fn plan_same_site_collapse_v1(
 }
 
 #[pyfunction]
-fn office_copy_planner_version() -> &'static str {
+pub(crate) fn office_copy_planner_version() -> &'static str {
     crate::address_site_collapse::OFFICE_COPY_PLANNER_VERSION
 }
 
@@ -227,7 +234,7 @@ fn plan_fallback_sites_py(
 }
 
 #[pyclass]
-struct OfficeKeyCopyPlanner {
+pub(crate) struct OfficeKeyCopyPlanner {
     core: crate::address_site_collapse::OfficeKeyCopyPlannerCore,
 }
 

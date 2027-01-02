@@ -1,3 +1,7 @@
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::types::{PyBytes, PyDict, PyList};
+
 fn provider_directory_value<'py>(
     py: Python<'py>,
     value: &crate::provider_directory_rows::RowValue,
@@ -40,7 +44,7 @@ fn provider_directory_dict<'py>(
 
 /// The batch context, read from a dict with exactly these keys.
 #[derive(FromPyObject)]
-struct ProviderDirectoryRowsContext {
+pub(crate) struct ProviderDirectoryRowsContext {
     #[pyo3(item)]
     source_id: String,
     #[pyo3(item)]
@@ -97,7 +101,7 @@ fn provider_directory_line_bytes<'py>(
 /// Returns `("rows", rows, rows_fetched, payload_texts, merged_roles)` or `("unsupported", reason)`.
 /// `merged_roles` holds `(base_hash, entry_hashes, composed_hash)` per merged-role row, else `None`.
 #[pyfunction]
-fn prepare_provider_directory_rows_v1<'py>(
+pub(crate) fn prepare_provider_directory_rows_v1<'py>(
     py: Python<'py>,
     lines: &Bound<'py, PyList>,
     resource_type: &str,
@@ -157,7 +161,7 @@ fn prepare_provider_directory_rows_v1<'py>(
 /// `(resource_id, row_bytes)`, `None` for a skipped line, or the reason string for a line left to Python.
 /// `error` is the batch error today's handling returns at the line after the last entry.
 #[pyfunction]
-fn prepare_provider_directory_row_lines_v1<'py>(
+pub(crate) fn prepare_provider_directory_row_lines_v1<'py>(
     py: Python<'py>,
     lines: &Bound<'py, PyList>,
     resource_type: &str,
@@ -197,12 +201,12 @@ fn prepare_provider_directory_row_lines_v1<'py>(
 }
 
 #[pyfunction]
-fn provider_directory_rows_version() -> &'static str {
+pub(crate) fn provider_directory_rows_version() -> &'static str {
     crate::provider_directory_rows::CONTRACT
 }
 
 #[pyfunction]
-fn verify_provider_directory_merged_role_page_v1(
+pub(crate) fn verify_provider_directory_merged_role_page_v1(
     py: Python<'_>,
     rows: Vec<(String, String, String)>,
 ) -> Option<(Py<PyBytes>, Vec<usize>)> {

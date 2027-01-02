@@ -1,3 +1,15 @@
+use super::pipeline::{
+    load_aliases, load_memberships, pair_matches, preferred_pairs, raw_geo_index, sha256_file,
+    write_candidates,
+};
+use super::types::{invalid, parse_archive, RunConfig, RunSummary};
+use super::ADDRESS_EVIDENCE_ALIAS_NATIVE_CONTRACT;
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{self, BufWriter};
+use std::path::Path;
+use std::time::Instant;
+
 /// Derive one exact reviewed shadow candidate set from a frozen PostgreSQL snapshot.
 pub fn derive_evidence_alias_candidates(
     archive_path: &Path,

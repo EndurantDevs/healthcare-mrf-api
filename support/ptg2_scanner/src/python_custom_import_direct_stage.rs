@@ -3,6 +3,17 @@ use crate::custom_import_direct_stage::{
     DirectStageBatchConfig, DirectStageBatchResult, MAX_DIRECT_STAGE_BUCKETS,
     MAX_DIRECT_STAGE_INPUT_BYTES, MAX_DIRECT_STAGE_ROWS,
 };
+use crate::custom_import_source_columns::{Column, ColumnLayout};
+use crate::python_custom_import::{
+    bounded_scalar_text, source_document_pool, source_encoding_slot, source_identifier,
+    verification_integer,
+};
+use crate::python_custom_import_source_columns::{
+    column_bool, column_bytes_copy, column_bytes_len, column_exact_tuple, column_layout_input,
+};
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::types::{PyBytes, PyList, PyTuple};
 
 /// Compiled immutable layout for direct compact v2 columnar staging.
 #[pyclass(
@@ -10,7 +21,7 @@ use crate::custom_import_direct_stage::{
     module = "ptg2_address_canon",
     name = "_DirectStageColumnsPlan"
 )]
-struct DirectStageColumnsPlan {
+pub(crate) struct DirectStageColumnsPlan {
     layout: ColumnLayout,
     input_bytes: usize,
 }
@@ -38,7 +49,7 @@ impl DirectStageColumnsPlan {
     }
 }
 
-fn direct_stage_usize(
+pub(crate) fn direct_stage_usize(
     value: &Bound<'_, PyAny>,
     minimum: i64,
     maximum: i64,
@@ -267,14 +278,14 @@ impl DirectStageColumnsPlan {
 }
 
 #[pyfunction]
-fn custom_import_direct_stage_plan_v1(
+pub(crate) fn custom_import_direct_stage_plan_v1(
     layout: &Bound<'_, PyTuple>,
 ) -> PyResult<DirectStageColumnsPlan> {
     DirectStageColumnsPlan::compile(layout)
 }
 
 #[pyfunction]
-fn custom_import_finalize_direct_stage_copy_v1<'py>(
+pub(crate) fn custom_import_finalize_direct_stage_copy_v1<'py>(
     py: Python<'py>,
     chunks: &Bound<'py, PyAny>,
     pack_id: &Bound<'py, PyAny>,
@@ -309,7 +320,7 @@ fn custom_import_finalize_direct_stage_copy_v1<'py>(
 }
 
 #[pyfunction]
-fn custom_import_pack_hash_v1<'py>(
+pub(crate) fn custom_import_pack_hash_v1<'py>(
     py: Python<'py>,
     label: &Bound<'py, PyAny>,
     hash_chunks: &Bound<'py, PyAny>,

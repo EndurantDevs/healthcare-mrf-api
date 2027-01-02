@@ -1,11 +1,16 @@
 // Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 
+use crate::python_canonicalization::location_canon_pool;
+use pyo3::exceptions::PyValueError;
 use pyo3::intern;
+use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedStr as WitnessBackedStr;
-use pyo3::types::{PyAnyMethods, PyDictMethods, PySequence};
+use pyo3::types::{
+    PyAnyMethods, PyBool, PyBytes, PyDict, PyDictMethods, PyInt, PySequence, PyString,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
-type ExtractedWitnessRow = (
+pub(crate) type ExtractedWitnessRow = (
     WitnessBackedStr,
     WitnessBackedStr,
     WitnessBackedStr,
@@ -14,7 +19,7 @@ type ExtractedWitnessRow = (
     Option<WitnessBackedStr>,
 );
 
-enum ExtractWitnessRows {
+pub(crate) enum ExtractWitnessRows {
     Extracted(Vec<ExtractedWitnessRow>),
     FallbackRequired,
 }
@@ -30,7 +35,10 @@ fn extract_exact_str_item(
     item.extract::<WitnessBackedStr>()
 }
 
-fn extract_witness_rows(py: Python<'_>, rows: &Bound<'_, PyAny>) -> PyResult<ExtractWitnessRows> {
+pub(crate) fn extract_witness_rows(
+    py: Python<'_>,
+    rows: &Bound<'_, PyAny>,
+) -> PyResult<ExtractWitnessRows> {
     let sequence = rows
         .cast::<PySequence>()
         .map_err(|_| PyValueError::new_err("page_bounds"))?;
@@ -99,19 +107,20 @@ fn extract_witness_rows(py: Python<'_>, rows: &Bound<'_, PyAny>) -> PyResult<Ext
     Ok(ExtractWitnessRows::Extracted(extracted))
 }
 
-type ValidatedWitnessResult = (String, String, BTreeMap<String, usize>);
-type PreparedTypedPageResult = (String, usize, String, String, BTreeMap<String, usize>);
-type PreparedTypedCopyResult = (Py<PyBytes>, usize, String, String, BTreeMap<String, usize>);
+pub(crate) type ValidatedWitnessResult = (String, String, BTreeMap<String, usize>);
+pub(crate) type PreparedTypedPageResult = (String, usize, String, String, BTreeMap<String, usize>);
+pub(crate) type PreparedTypedCopyResult =
+    (Py<PyBytes>, usize, String, String, BTreeMap<String, usize>);
 
 #[derive(FromPyObject)]
-enum TypedCopyFlags {
+pub(crate) enum TypedCopyFlags {
     CompletionOnly(bool),
     WithPrimaryOrgFallback(bool, bool),
     WithRoleNpiPolicy(bool, bool, bool),
 }
 
 #[pyfunction]
-fn validate_fhir_witness_page(
+pub(crate) fn validate_fhir_witness_page(
     py: Python<'_>,
     rows: &Bound<'_, PyAny>,
     dataset_id: &str,
@@ -159,7 +168,7 @@ fn validate_fhir_witness_page(
 }
 
 #[pyfunction]
-fn prepare_typed_fhir_page(
+pub(crate) fn prepare_typed_fhir_page(
     py: Python<'_>,
     rows: &Bound<'_, PyAny>,
     scope: (&str, &str),
@@ -217,7 +226,7 @@ fn prepare_typed_fhir_page(
 }
 
 #[pyfunction]
-fn prepare_typed_fhir_copy_page(
+pub(crate) fn prepare_typed_fhir_copy_page(
     py: Python<'_>,
     rows: &Bound<'_, PyAny>,
     scope: (&str, &str),
@@ -294,7 +303,7 @@ fn prepare_typed_fhir_copy_page(
 }
 
 #[pyfunction]
-fn prepare_typed_plan_tier_copy(
+pub(crate) fn prepare_typed_plan_tier_copy(
     py: Python<'_>,
     rows: &Bound<'_, PyAny>,
     scope: (&str, &str),
@@ -359,10 +368,10 @@ fn prepare_typed_plan_tier_copy(
     )))
 }
 
-type FoldedRootsOutput = (Py<PyBytes>, BTreeMap<String, (Py<PyBytes>, usize)>);
+pub(crate) type FoldedRootsOutput = (Py<PyBytes>, BTreeMap<String, (Py<PyBytes>, usize)>);
 
 #[pyfunction]
-fn fold_stored_resource_roots_page(
+pub(crate) fn fold_stored_resource_roots_page(
     py: Python<'_>,
     rows: &Bound<'_, PyAny>,
     allowed_kinds: Vec<String>,
@@ -419,7 +428,10 @@ fn fold_stored_resource_roots_page(
 /// for flat scalar dicts without allocating a serialized JSON string.
 /// Returns `None` when a nested or non-scalar value requires Python's JSON encoder.
 #[pyfunction]
-fn compact_json_utf8_len_fits(rows: &Bound<'_, PyAny>, max_bytes: usize) -> PyResult<Option<bool>> {
+pub(crate) fn compact_json_utf8_len_fits(
+    rows: &Bound<'_, PyAny>,
+    max_bytes: usize,
+) -> PyResult<Option<bool>> {
     let Ok(sequence) = rows.cast::<PySequence>() else {
         return Ok(None);
     };

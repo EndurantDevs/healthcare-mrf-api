@@ -1,5 +1,12 @@
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::types::PyBytes;
+
 #[pyfunction]
-fn prepare_entity_address_rows(py: Python<'_>, input: &[u8]) -> PyResult<(Py<PyBytes>, usize)> {
+pub(crate) fn prepare_entity_address_rows(
+    py: Python<'_>,
+    input: &[u8],
+) -> PyResult<(Py<PyBytes>, usize)> {
     let prepared = py
         .detach(|| crate::entity_address_rows::prepare_entity_address_rows(input))
         .map_err(PyValueError::new_err)?;
@@ -10,6 +17,6 @@ fn prepare_entity_address_rows(py: Python<'_>, input: &[u8]) -> PyResult<(Py<PyB
 }
 
 #[pyfunction]
-fn entity_address_rows_version() -> &'static str {
+pub(crate) fn entity_address_rows_version() -> &'static str {
     crate::entity_address_rows::CONTRACT
 }

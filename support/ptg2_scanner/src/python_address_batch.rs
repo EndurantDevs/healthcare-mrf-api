@@ -1,3 +1,9 @@
+use crate::python_canonicalization::{canonical_to_dict, location_canon_pool, AddressRow};
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::types::PyList;
+use rayon::prelude::*;
+
 #[derive(serde::Serialize)]
 struct PreparedAddressJson<'a> {
     address_key: Option<&'a str>,
@@ -23,7 +29,7 @@ struct PreparedAddressJson<'a> {
 }
 
 #[pyfunction]
-fn format_address_batch(
+pub(crate) fn format_address_batch(
     py: Python<'_>,
     rows: Vec<AddressRow>,
 ) -> PyResult<Vec<(bool, Option<String>)>> {
@@ -50,7 +56,7 @@ fn format_address_batch(
 }
 
 #[pyfunction]
-fn prepare_address_batch_json(
+pub(crate) fn prepare_address_batch_json(
     py: Python<'_>,
     rows: Vec<AddressRow>,
 ) -> PyResult<Vec<Option<String>>> {
@@ -102,7 +108,7 @@ fn prepare_address_batch_json(
 }
 
 #[pyfunction]
-fn prepare_address_batch(py: Python<'_>, rows: Vec<AddressRow>) -> PyResult<Py<PyList>> {
+pub(crate) fn prepare_address_batch(py: Python<'_>, rows: Vec<AddressRow>) -> PyResult<Py<PyList>> {
     let pool = location_canon_pool()?;
     let prepared = py.detach(|| {
         pool.install(|| {
@@ -147,6 +153,8 @@ fn prepare_address_batch(py: Python<'_>, rows: Vec<AddressRow>) -> PyResult<Py<P
 #[cfg(test)]
 mod address_batch_tests {
     use super::*;
+    use crate::python_api::ptg2_address_canon;
+    use crate::python_canonicalization::canonicalize_batch;
 
     #[test]
     fn address_batch_preserves_null_fallback_and_canonical_fields() {
