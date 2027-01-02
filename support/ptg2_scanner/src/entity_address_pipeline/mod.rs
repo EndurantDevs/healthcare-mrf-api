@@ -29,6 +29,7 @@ use crate::address_corroboration_parallel_io::{
 use crate::entity_address_pipeline::aggregate::aggregate_bucket_entries;
 use crate::entity_address_pipeline::archive_index::{
     AliasViolation, ArchiveGapRecord, ArchiveIndex, ArchiveResolveOptions, EvidenceMatchKey,
+    ReduceCoordIndex,
 };
 use crate::entity_address_pipeline::bucket_codec::{
     read_bucket_entry, read_npi_context_record, write_bucket_entry, write_npi_context_record,
@@ -40,7 +41,7 @@ use crate::entity_address_pipeline::emitters::{
 };
 use crate::entity_address_pipeline::geohash::{parse_pg_int_array, parse_pg_timestamp_micros};
 use crate::entity_address_pipeline::post_passes::{
-    apply_post_passes_and_cluster_sort, BucketPassMetrics,
+    apply_coord_backfill_and_cluster_sort, reconcile_cross_role_phones, BucketPassMetrics,
 };
 use crate::entity_address_pipeline::raw_codec::{
     parse_and_enrich_source_line, CachedCanonFields, CanonTupleKey, ParseLineCaches,
@@ -51,7 +52,16 @@ use crate::entity_address_rows::trim_slice;
 pub const NON_PORTABLE_EXIT_CODE: i32 = 42;
 pub const ARCHIVE_GAPS_EXIT_CODE: i32 = 43;
 const MIN_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
-const LOCAL_FLUSH_BYTES: usize = 256 * 1024;
+const LOCAL_FLUSH_BYTES: usize = 128 * 1024;
+
+fn maybe_trim_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: `libc::malloc_trim(0)` has no preconditions and asks glibc to release
+    // unused heap pages back to the OS after dropping ingest-only index state.
+    unsafe {
+        let _ = libc::malloc_trim(0);
+    }
+}
 
 struct UnifyCliArgs {
     archive: Option<PathBuf>,
@@ -121,7 +131,7 @@ fn parse_unify_args(args: &[String]) -> Result<UnifyCliArgs, String> {
     let mut pg_unicode_space = false;
     let mut pg_unicode_case = false;
     let mut delete_inputs = false;
-    let mut buckets = 32usize;
+    let mut buckets = 256usize;
     let mut threads = 8usize;
     let mut idx = 0usize;
     while idx < args.len() {
@@ -398,35 +408,17 @@ fn load_npi_context_bucket(path: &Path) -> io::Result<HashMap<i64, NpiContextRec
     Ok(map)
 }
 
-fn hydrate_overlay_npi_context(entries: &mut [RawBucketEntry], ctx_path: &Path) -> io::Result<()> {
+fn load_bucket_npi_context(
+    entries: &[RawBucketEntry],
+    ctx_path: &Path,
+) -> io::Result<HashMap<i64, NpiContextRecord>> {
     if !entries.iter().any(|entry| entry.needs_npi_context) {
         let _ = fs::remove_file(ctx_path);
-        return Ok(());
+        return Ok(HashMap::new());
     }
     let ctx_map = load_npi_context_bucket(ctx_path)?;
     let _ = fs::remove_file(ctx_path);
-    for entry in entries.iter_mut() {
-        if !entry.needs_npi_context {
-            continue;
-        }
-        if let Some(ctx) = entry.npi.and_then(|npi| ctx_map.get(&npi)) {
-            entry.entity_name = ctx.entity_name.clone();
-            entry.entity_subtype = ctx.entity_subtype.clone();
-            entry.taxonomy_array = ctx.taxonomy_array.clone();
-            entry.plans_network_array = ctx.plans_network_array.clone();
-            entry.procedures_array = ctx.procedures_array.clone();
-            entry.medications_array = ctx.medications_array.clone();
-        } else {
-            entry.entity_name = None;
-            entry.entity_subtype = None;
-            entry.taxonomy_array = vec![0];
-            entry.plans_network_array = vec![0];
-            entry.procedures_array = vec![0];
-            entry.medications_array = vec![0];
-        }
-        entry.needs_npi_context = false;
-    }
-    Ok(())
+    Ok(ctx_map)
 }
 
 struct IngestOutcome {
@@ -565,7 +557,7 @@ struct BucketReduceOutcome {
 
 struct ReduceBucketCtx<'a> {
     cli: &'a UnifyCliArgs,
-    archive: &'a ArchiveIndex,
+    coords: &'a ReduceCoordIndex,
     npi_dates: &'a HashMap<i64, String>,
     npi_ctx_paths: &'a [PathBuf],
     freshness_cutoff_micros: i64,
@@ -577,8 +569,9 @@ fn reduce_one_bucket(
     ev_offset: i64,
     ctx: &ReduceBucketCtx<'_>,
 ) -> Result<BucketReduceOutcome, String> {
-    let mut raw_entries =
+    let raw_entries =
         load_bucket_entries(bucket_path).map_err(|e| format!("read bucket {bucket_idx}: {e}"))?;
+    let _ = fs::remove_file(bucket_path);
     if raw_entries.is_empty() {
         let _ = fs::remove_file(&ctx.npi_ctx_paths[bucket_idx]);
         return Ok(BucketReduceOutcome {
@@ -589,27 +582,16 @@ fn reduce_one_bucket(
             metrics: BucketPassMetrics::default(),
         });
     }
-    hydrate_overlay_npi_context(&mut raw_entries, &ctx.npi_ctx_paths[bucket_idx])
-        .map_err(|e| format!("hydrate npi_ctx bucket {bucket_idx}: {e}"))?;
+    let npi_ctx = load_bucket_npi_context(&raw_entries, &ctx.npi_ctx_paths[bucket_idx])
+        .map_err(|e| format!("load npi_ctx bucket {bucket_idx}: {e}"))?;
     let (mut unified, unformatted_rows) = aggregate_bucket_entries(
         &raw_entries,
+        &npi_ctx,
         ctx.freshness_cutoff_micros,
         ctx.cli.compact_record_ids,
     );
-    let metrics = apply_post_passes_and_cluster_sort(&mut unified, &raw_entries, ctx.archive);
-    let stage_path = ctx
-        .cli
-        .stage_out_dir
-        .join(format!("stage_{bucket_idx:03}.tsv"));
-    let stage_rows = write_stage_shard_tsv(&stage_path, &unified)
-        .map_err(|e| format!("write stage shard {bucket_idx}: {e}"))?;
-    let corrob_rows = if let Some(ref corrob_dir) = ctx.cli.corrob_stage_out_dir {
-        let corrob_path = corrob_dir.join(format!("corrob_stage_{bucket_idx:03}.tsv"));
-        write_corrob_stage_shard_tsv(&corrob_path, &unified, ctx.npi_dates)
-            .map_err(|e| format!("write corrob shard {bucket_idx}: {e}"))?
-    } else {
-        0
-    };
+    drop(npi_ctx);
+    let cross_role_phone_rows = reconcile_cross_role_phones(&mut unified, &raw_entries);
     let evidence_rows = if let Some(ref ev_dir) = ctx.cli.evidence_out_dir {
         let ev_path = ev_dir.join(format!("evidence_{bucket_idx:03}.tsv"));
         write_evidence_shard_tsv(
@@ -623,7 +605,22 @@ fn reduce_one_bucket(
     } else {
         0
     };
-    let _ = fs::remove_file(bucket_path);
+    drop(raw_entries);
+    let metrics =
+        apply_coord_backfill_and_cluster_sort(&mut unified, cross_role_phone_rows, ctx.coords);
+    let stage_path = ctx
+        .cli
+        .stage_out_dir
+        .join(format!("stage_{bucket_idx:03}.tsv"));
+    let stage_rows = write_stage_shard_tsv(&stage_path, &unified)
+        .map_err(|e| format!("write stage shard {bucket_idx}: {e}"))?;
+    let corrob_rows = if let Some(ref corrob_dir) = ctx.cli.corrob_stage_out_dir {
+        let corrob_path = corrob_dir.join(format!("corrob_stage_{bucket_idx:03}.tsv"));
+        write_corrob_stage_shard_tsv(&corrob_path, &unified, ctx.npi_dates)
+            .map_err(|e| format!("write corrob shard {bucket_idx}: {e}"))?
+    } else {
+        0
+    };
     Ok(BucketReduceOutcome {
         stage_rows,
         evidence_rows,
@@ -681,6 +678,12 @@ pub fn run_unify_cli(args: &[String]) -> Result<i32, String> {
         for src_path in cli.sources.iter().chain(cli.overlay_sources.iter()) {
             let _ = fs::remove_file(src_path);
         }
+        for ref_path in [&cli.archive, &cli.aliases, &cli.npi_dates]
+            .into_iter()
+            .flatten()
+        {
+            let _ = fs::remove_file(ref_path);
+        }
     }
     if let Some(violation) = ingest.alias_violation {
         let report = UnifyStatsReport {
@@ -692,6 +695,8 @@ pub fn run_unify_cli(args: &[String]) -> Result<i32, String> {
         fs::write(&cli.stats_out, body).map_err(|e| format!("write stats: {e}"))?;
         return Ok(0);
     }
+    let reduce_coords = archive.into_reduce_coord_index();
+    maybe_trim_heap();
     if !cli.overlay_sources.is_empty() && !cli.npi_context.is_empty() {
         bucket_npi_context_files(&cli.npi_context, &npi_ctx_paths, cli.buckets, cli.threads)?;
         if cli.delete_inputs {
@@ -709,7 +714,7 @@ pub fn run_unify_cli(args: &[String]) -> Result<i32, String> {
     }
     let reduce_ctx = ReduceBucketCtx {
         cli: &cli,
-        archive: &archive,
+        coords: &reduce_coords,
         npi_dates: &npi_dates,
         npi_ctx_paths: &npi_ctx_paths,
         freshness_cutoff_micros,
