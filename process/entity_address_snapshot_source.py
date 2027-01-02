@@ -15,10 +15,10 @@ import asyncio
 import importlib
 import math
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from types import SimpleNamespace
-from typing import Any, Mapping
+from typing import Any
 from uuid import UUID
 
 from sqlalchemy import Column, MetaData, Table, select, text
@@ -393,30 +393,35 @@ def native_entity_address_source_copy(*, max_bytes, timeout):
 _LEGACY_SOURCE_CATALOG_SQL = text(
     "SELECT c.oid::bigint AS relation_oid, c.relname::text AS relation_name, "
     "n.nspname::text AS schema_name, ARRAY(SELECT a.attname::text FROM "
-    "pg_catalog.pg_attribute a WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.at"
-    "tnum) AS columns FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace W"
-    "HERE c.oid=pg_catalog.to_regclass(:relation) AND c.relkind='r' AND c.relpersistence='p' AND NOT c.re"
-    "lispartition AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity AND NOT EXISTS(SELECT 1 FROM pg_"
-    "catalog.pg_inherits WHERE inhrelid=c.oid OR inhparent=c.oid) AND NOT EXISTS(SELECT 1 FROM pg_catalog"
-    ".pg_trigger WHERE tgrelid=c.oid AND NOT tgisinternal) AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_rew"
-    "rite WHERE ev_class=c.oid) AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid=c.oi"
-    "d AND (contype NOT IN ('p','u','c','n') OR NOT convalidated)) AND NOT EXISTS(SELECT 1 FROM pg_catalo"
-    "g.pg_attribute a WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped AND (a.attgenerated<>'"
-    "' OR a.attidentity<>'')) AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_attrdef ad JOIN pg_catalog.pg_at"
-    "tribute a ON a.attrelid=ad.adrelid AND a.attnum=ad.adnum JOIN pg_catalog.pg_depend d ON d.classid='p"
-    "g_catalog.pg_attrdef'::regclass AND d.objid=ad.oid AND d.refclassid='pg_catalog.pg_class'::regclass "
-    "AND d.deptype='n' WHERE ad.adrelid=c.oid AND NOT (c.relname='entity_address_evidence' AND a.attname="
-    "'evidence_id' AND EXISTS(SELECT 1 FROM pg_catalog.pg_class seq JOIN pg_catalog.pg_depend owned ON ow"
-    "ned.classid='pg_catalog.pg_class'::regclass AND owned.objid=seq.oid AND owned.refclassid='pg_catalog"
-    ".pg_class'::regclass AND owned.refobjid=c.oid AND owned.refobjsubid=a.attnum AND owned.deptype='a' W"
-    "HERE seq.oid=d.refobjid AND seq.relkind='S' AND seq.relnamespace=c.relnamespace))) AND NOT EXISTS(SE"
-    "LECT 1 FROM pg_catalog.pg_depend d WHERE ((d.classid='pg_catalog.pg_attrdef'::regclass AND d.objid I"
-    "N (SELECT oid FROM pg_catalog.pg_attrdef WHERE adrelid=c.oid)) OR (d.classid='pg_catalog.pg_constrai"
-    "nt'::regclass AND d.objid IN (SELECT oid FROM pg_catalog.pg_constraint WHERE conrelid=c.oid))) AND ("
-    "(d.refclassid='pg_catalog.pg_proc'::regclass AND EXISTS (SELECT 1 FROM pg_catalog.pg_proc p WHERE p."
-    "oid=d.refobjid AND p.pronamespace<>'pg_catalog'::regnamespace)) OR (d.refclassid='pg_catalog.pg_oper"
-    "ator'::regclass AND EXISTS (SELECT 1 FROM pg_catalog.pg_operator o WHERE o.oid=d.refobjid AND o.oprn"
-    "amespace<>'pg_catalog'::regnamespace))))"
+    "pg_catalog.pg_attribute a WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum) "
+    "AS columns FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace "
+    "WHERE c.oid=pg_catalog.to_regclass(:relation) AND c.relkind='r' AND c.relpersistence='p' "
+    "AND NOT c.relispartition AND NOT c.relhassubclass "
+    "AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid=c.oid "
+    "AND (contype NOT IN ('p','u','c','n') OR NOT convalidated)) "
+    "AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_attribute a WHERE a.attrelid=c.oid AND a.attnum>0 "
+    "AND NOT a.attisdropped AND (a.attgenerated<>'' OR a.attidentity<>'')) "
+    "AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_attrdef ad JOIN pg_catalog.pg_attribute a "
+    "ON a.attrelid=ad.adrelid AND a.attnum=ad.adnum JOIN pg_catalog.pg_depend d "
+    "ON d.classid='pg_catalog.pg_attrdef'::regclass AND d.objid=ad.oid "
+    "AND d.refclassid='pg_catalog.pg_class'::regclass AND d.deptype='n' "
+    "WHERE ad.adrelid=c.oid AND NOT (c.relname='entity_address_evidence' AND a.attname='evidence_id' "
+    "AND EXISTS(SELECT 1 FROM pg_catalog.pg_class seq JOIN pg_catalog.pg_depend owned "
+    "ON owned.classid='pg_catalog.pg_class'::regclass AND owned.objid=seq.oid "
+    "AND owned.refclassid='pg_catalog.pg_class'::regclass AND owned.refobjid=c.oid "
+    "AND owned.refobjsubid=a.attnum AND owned.deptype='a' "
+    "WHERE seq.oid=d.refobjid AND seq.relkind='S' AND seq.relnamespace=c.relnamespace))) "
+    "AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_depend d "
+    "WHERE ((d.classid='pg_catalog.pg_attrdef'::regclass AND d.objid IN "
+    "(SELECT oid FROM pg_catalog.pg_attrdef WHERE adrelid=c.oid)) "
+    "OR (d.classid='pg_catalog.pg_constraint'::regclass AND d.objid IN "
+    "(SELECT oid FROM pg_catalog.pg_constraint WHERE conrelid=c.oid))) "
+    "AND ((d.refclassid='pg_catalog.pg_proc'::regclass AND EXISTS "
+    "(SELECT 1 FROM pg_catalog.pg_proc p WHERE p.oid=d.refobjid "
+    "AND p.pronamespace<>'pg_catalog'::regnamespace)) "
+    "OR (d.refclassid='pg_catalog.pg_operator'::regclass AND EXISTS "
+    "(SELECT 1 FROM pg_catalog.pg_operator o WHERE o.oid=d.refobjid "
+    "AND o.oprnamespace<>'pg_catalog'::regnamespace))))"
 )
 
 

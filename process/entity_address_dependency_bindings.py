@@ -168,7 +168,7 @@ def activate_geo_assurance_candidate_sql(db_schema: str, *, dependency_bindings=
        AND candidate_relation_signature - '{db_schema}.npi_result_generation' = ({signature})
        AND {generation_matches}
        AND EXISTS(SELECT 1 FROM pg_class live WHERE live.oid=to_regclass('{db_schema}.entity_address_unified')
-           AND live.relkind='r' AND live.relpersistence='p' AND NOT live.relrowsecurity AND NOT live.relforcerowsecurity)
+           AND live.relkind='r' AND live.relpersistence='p')
     RETURNING active_geo_assurance_version;
     """
 

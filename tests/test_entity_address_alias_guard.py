@@ -104,19 +104,26 @@ def _relation_rows():
             "relname": name,
             "relkind": "r",
             "relpersistence": "p",
-            "relrowsecurity": False,
-            "relforcerowsecurity": False,
             "relispartition": False,
-            "unsafe": False,
+            "relhassubclass": False,
         }
         for index, name in enumerate((guard.alias._STATE_TABLE, guard.alias._ALIAS_TABLE))
     ]
 
 
-@pytest.mark.parametrize("changed", ["rules", "row_security"])
+@pytest.mark.parametrize("changed", ["view", "unlogged", "partition", "subclass", "missing"])
 async def test_ordinary_destructive_authority_is_rejected_before_reading_aliases(changed):
     rows = _relation_rows()
-    rows[0]["unsafe" if changed == "rules" else "relrowsecurity"] = True
+    if changed == "view":
+        rows[0]["relkind"] = "v"
+    elif changed == "unlogged":
+        rows[0]["relpersistence"] = "u"
+    elif changed == "partition":
+        rows[0]["relispartition"] = True
+    elif changed == "subclass":
+        rows[0]["relhassubclass"] = True
+    else:
+        rows.pop()
     with pytest.raises(guard.alias.EntityAddressSnapshotAliasError, match="relation authority is unavailable"):
         await guard._relation_catalog(_session(rows), "example")
 
@@ -126,7 +133,18 @@ async def test_relation_catalog_reads_no_owner_file_or_role_membership(monkeypat
     monkeypatch.setattr(guard.alias, "_require_relation_shape", AsyncMock())
     assert await guard._relation_catalog(session, "example") == _relation_rows()
     sql = str(session.execute.await_args.args[0])
-    for removed in ("relowner", "nspowner", "filenode", "pg_has_role", "pg_roles"):
+    assert "c.relhassubclass" in sql and "c.relispartition" in sql
+    for removed in (
+        "relowner",
+        "nspowner",
+        "filenode",
+        "pg_has_role",
+        "pg_roles",
+        "relrowsecurity",
+        "relforcerowsecurity",
+        "pg_rewrite",
+        "pg_inherits",
+    ):
         assert removed not in sql
 
 

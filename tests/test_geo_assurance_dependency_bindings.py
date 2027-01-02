@@ -119,9 +119,17 @@ def test_prepared_name_helpers_keep_a_closed_family_without_assigning_freshness(
     assert bindings_by_name == before
     assert locks.startswith("LOCK TABLE ONLY ") and locks.endswith(" IN ACCESS SHARE MODE;")
     assert checks.count("EXISTS (SELECT 1 FROM pg_catalog.pg_class held") == 6
-    assert "NOT held.relrowsecurity" in checks
+    assert checks.count("held.relkind='r' AND held.relpersistence='p' AND NOT held.relispartition") == 6
     assert not any(
-        token in checks for token in ("pg_relation_filenode", "relowner", "relacl", "active_relation_signature")
+        token in checks
+        for token in (
+            "pg_relation_filenode",
+            "relowner",
+            "relacl",
+            "relrowsecurity",
+            "relforcerowsecurity",
+            "active_relation_signature",
+        )
     )
     for binding in bindings_by_name.values():
         relation = f'"{binding["schema_name"]}"."{binding["table_name"]}"'
@@ -647,6 +655,7 @@ def test_held_signature_and_activation_do_not_query_canonical_generation():
         dependency_state.activate_geo_assurance_candidate_sql("mrf", dependency_bindings=bindings_by_name),
     ):
         assert "FROM mrf.npi_result_generation" not in sql
+        assert "relrowsecurity" not in sql and "relforcerowsecurity" not in sql
     signature_by_name = {name: [entry["schema_name"], entry["table_name"]] for name, entry in bindings_by_name.items()}
     signature_by_name["mrf.npi_result_generation"] = _named_canonical_signature()["mrf.npi_result_generation"]
     with pytest.raises(ValueError):

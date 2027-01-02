@@ -111,10 +111,7 @@ async def _relation_catalog(session, schema):
         (
             await session.execute(
                 text(
-                    "SELECT c.oid,c.relname,c.relkind::text,c.relpersistence::text,c.relrowsecurity,c.relforcerowsecurity,"
-                    "c.relispartition,"
-                    "EXISTS(SELECT 1 FROM pg_catalog.pg_rewrite r WHERE r.ev_class=c.oid) "
-                    "OR EXISTS(SELECT 1 FROM pg_catalog.pg_inherits i WHERE i.inhrelid=c.oid OR i.inhparent=c.oid) AS unsafe "
+                    "SELECT c.oid,c.relname,c.relkind::text,c.relpersistence::text,c.relispartition,c.relhassubclass "
                     "FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace "
                     "WHERE n.nspname=:schema AND c.relname=ANY(:names) ORDER BY c.relname"
                 ),
@@ -130,9 +127,8 @@ async def _relation_catalog(session, schema):
         and all(
             catalog_row["relkind"] == "r"
             and catalog_row["relpersistence"] == "p"
-            and not any(
-                catalog_row[field] for field in ("relrowsecurity", "relforcerowsecurity", "relispartition", "unsafe")
-            )
+            and not catalog_row["relispartition"]
+            and not catalog_row["relhassubclass"]
             for catalog_row in catalog_rows
         ),
         "relation authority is unavailable",

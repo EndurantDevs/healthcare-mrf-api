@@ -57,7 +57,7 @@ async def test_absent_cms_history_does_not_admit_any_hook():
     )
 
 
-@pytest.mark.parametrize("damage", ["missing", "extra", "renamed", "row_security", "partition", "temporary"])
+@pytest.mark.parametrize("damage", ["missing", "extra", "renamed", "unsupported"])
 async def test_cms_guard_damage_refuses_publication(damage):
     """Incomplete or unsupported native state prevents reaching the CMS history decision."""
     records = _state_records()
@@ -94,8 +94,16 @@ async def test_cms_catalog_attestation_keeps_owner_function_and_constraint_envel
     session = _state_session()
     await preparation._lock_publication_state(session, "example")
     statements = "\n".join(str(call.args[0]) for call in session.execute.await_args_list)
-    assert "relkind='r'" in statements and "relpersistence='p'" in statements
-    assert "NOT c.relrowsecurity" in statements
+    assert "relkind='r'" in statements and "relpersistence='p'" in statements and "NOT c.relispartition" in statements
     assert not any(
-        token in statements for token in ("relowner", "relacl", "pg_has_role", "prosrc", "pg_relation_filenode")
+        token in statements
+        for token in (
+            "relowner",
+            "relacl",
+            "pg_has_role",
+            "prosrc",
+            "pg_relation_filenode",
+            "relrowsecurity",
+            "relforcerowsecurity",
+        )
     )

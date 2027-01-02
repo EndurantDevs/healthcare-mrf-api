@@ -35,9 +35,6 @@ def _geo_signature(schema_name: str) -> tuple[tuple[str, int, int], ...]:
 
 
 def _install_observation_results(monkeypatch: pytest.MonkeyPatch, schema_name: str) -> None:
-    monkeypatch.setattr(
-        serving, "_relation_oid", AsyncMock(side_effect=AssertionError("live capture resolved a physical token"))
-    )
     monkeypatch.setattr(serving, "_require_declared_family", AsyncMock())
     monkeypatch.setattr(serving, "_alias_state", AsyncMock(return_value=(2, 1, 4)))
     monkeypatch.setattr(
@@ -69,6 +66,8 @@ async def test_queue_capture_uses_fixed_bounds_and_writer_lock_order(monkeypatch
     ]
     assert len([statement for statement in statements[4:11] if " IN ACCESS SHARE MODE" in statement]) == 7
     assert statements[11] == serving.geo_projection.projection_dependency_lock_sql("mrf")
+    assert not hasattr(serving, "_relation_oid") and not hasattr(serving, "_positive_oid")
+    assert not any("oid" in statement.casefold() for statement in statements)
     assert captured.contract == serving.NAMED_CONTRACT
     assert captured.relation_oids == ()
     assert all(set(entry) == {"model_name", "schema_name", "table_name"} for entry in captured.as_dict()["relations"])

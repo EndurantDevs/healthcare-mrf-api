@@ -84,12 +84,29 @@ def _legacy_prepared_adoption():
     )
 
 
-@pytest.mark.parametrize("invalid", [None, 0, -1, True, (1 << 32)])
-def test_serving_oid_guard_rejects_non_postgres_identity(invalid):
-    """Reject booleans, missing values, and out-of-range relation identities."""
-
-    with pytest.raises(ValueError, match="OID.*invalid"):
-        serving._positive_oid(invalid, field_name="relation OID")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("defect", [None, "missing", "absent", "reordered", "unaccepted"])
+async def test_serving_declared_family_validates_named_heaps_without_physical_lookup(defect):
+    """Validate the complete named permanent heap family with no physical-OID or RLS lookup."""
+    assert not hasattr(serving, "_relation_oid") and not hasattr(serving, "_positive_oid")
+    rows: list[dict[str, object]] = [{"name": name, "accepted": True} for _model, name in serving._RELATIONS]
+    if defect == "missing":
+        rows.pop()
+    elif defect == "absent":
+        rows[0]["accepted"] = None
+    elif defect == "reordered":
+        rows[0], rows[1] = rows[1], rows[0]
+    elif defect == "unaccepted":
+        rows[0]["accepted"] = False
+    session = SimpleNamespace(execute=AsyncMock(return_value=_mapped_result(rows=rows)))
+    if defect is None:
+        await serving._require_declared_family(session, "mrf")
+    else:
+        with pytest.raises(RuntimeError, match="relation is unavailable"):
+            await serving._require_declared_family(session, "mrf")
+    sql = str(session.execute.await_args.args[0])
+    assert "relation.relkind='r' AND relation.relpersistence='p'" in sql
+    assert "relrowsecurity" not in sql and "relforcerowsecurity" not in sql and "relation_oid" not in sql
 
 
 @pytest.mark.parametrize(
@@ -142,10 +159,10 @@ async def test_serving_database_guards_reject_missing_state_and_bad_geo_signatur
     """Reject absent relation/state rows and malformed current assurance evidence."""
 
     session = SimpleNamespace(
-        execute=AsyncMock(return_value=_mapped_result(row=None)), scalar=AsyncMock(return_value=None)
+        execute=AsyncMock(return_value=_mapped_result(rows=[])), scalar=AsyncMock(return_value=None)
     )
     with pytest.raises(RuntimeError, match="relation is unavailable"):
-        await serving._relation_oid(session, "mrf", "entity_address_unified")
+        await serving._require_declared_family(session, "mrf")
 
     session.execute.return_value = _mapped_result(rows=[])
     with pytest.raises(RuntimeError, match="alias state is invalid"):
@@ -176,9 +193,13 @@ async def test_alias_lock_and_relation_shape_fail_closed():
     with pytest.raises(alias.EntityAddressSnapshotAliasError, match="relations are unavailable"):
         await alias._lock_alias_relations(session, "mrf")
 
-    session.execute = AsyncMock(return_value=_mapped_result(row={"oid": 1, "relkind": "v"}))
-    with pytest.raises(alias.EntityAddressSnapshotAliasError, match="relation shape is unsupported"):
-        await alias._relation_oid(session, "mrf", "address_alias_v1")
+    for row in ({"oid": 1, "relkind": "v", "relpersistence": "p"}, {"oid": 1, "relkind": "r", "relpersistence": "u"}):
+        session.execute = AsyncMock(return_value=_mapped_result(row=row))
+        with pytest.raises(alias.EntityAddressSnapshotAliasError, match="relation shape is unsupported"):
+            await alias._relation_oid(session, "mrf", "address_alias_v1")
+        assert session.execute.await_args is not None
+        sql = str(session.execute.await_args.args[0])
+        assert "relrowsecurity" not in sql and "relforcerowsecurity" not in sql
 
 
 @pytest.mark.asyncio

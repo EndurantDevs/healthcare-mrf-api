@@ -7,8 +7,9 @@ from __future__ import annotations
 import hashlib
 import re
 import struct
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Mapping
+from typing import Any
 
 from sqlalchemy import Column, Integer, MetaData, SmallInteger, String, Table, Text, text
 from sqlalchemy.dialects.postgresql import UUID
@@ -225,8 +226,7 @@ async def _relation_oid(session: Any, schema_name: str, table_name: str) -> int:
             await session.execute(
                 text(
                     "SELECT relation.oid, relation.relkind::text AS relkind, "
-                    "relation.relpersistence::text AS relpersistence, relation.relrowsecurity, "
-                    "relation.relforcerowsecurity FROM pg_catalog.pg_class AS relation "
+                    "relation.relpersistence::text AS relpersistence FROM pg_catalog.pg_class AS relation "
                     "JOIN pg_catalog.pg_namespace AS namespace ON namespace.oid = relation.relnamespace "
                     "WHERE namespace.nspname = :schema_name AND relation.relname = :table_name"
                 ),
@@ -236,13 +236,7 @@ async def _relation_oid(session: Any, schema_name: str, table_name: str) -> int:
         .mappings()
         .one_or_none()
     )
-    if (
-        relation_metadata is None
-        or relation_metadata["relkind"] != "r"
-        or relation_metadata["relpersistence"] != "p"
-        or relation_metadata["relrowsecurity"]
-        or relation_metadata["relforcerowsecurity"]
-    ):
+    if relation_metadata is None or relation_metadata["relkind"] != "r" or relation_metadata["relpersistence"] != "p":
         raise EntityAddressSnapshotAliasError("entity-address alias receipt relation shape is unsupported")
     return int(relation_metadata["oid"])
 

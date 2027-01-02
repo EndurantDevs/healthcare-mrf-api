@@ -9,7 +9,7 @@ import json
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
@@ -125,7 +125,7 @@ async def _create_alias_relations(database: Database, schema: str, generation: i
             ),
             {
                 "generation": generation,
-                "updated_at": datetime(2026, 1, 1, tzinfo=timezone.utc),
+                "updated_at": datetime(2026, 1, 1, tzinfo=UTC),
             },
         )
 
@@ -752,12 +752,12 @@ async def test_native_destination_preserves_six_held_bindings_through_activation
                 await _activate(database, changed, fail_after_publish=False)
         held_tiger = bindings["tiger.zcta5"]
         relation = f'"{held_tiger["schema_name"]}"."{held_tiger["table_name"]}"'
-        await database.status(f"ALTER TABLE {relation} ENABLE ROW LEVEL SECURITY")
+        await database.status(f"ALTER TABLE {relation} SET UNLOGGED")
         try:
             with pytest.raises(destination.EntityAddressSnapshotDestinationError, match="candidate is stale"):
                 await _activate(database, stored, fail_after_publish=False)
         finally:
-            await database.status(f"ALTER TABLE {relation} DISABLE ROW LEVEL SECURITY")
+            await database.status(f"ALTER TABLE {relation} SET LOGGED")
         with pytest.raises(RuntimeError, match="synthetic receipt failure"):
             await _activate(database, stored, fail_after_publish=True)
         await _assert_family_contents(database, schema, incumbent, suffix="")
