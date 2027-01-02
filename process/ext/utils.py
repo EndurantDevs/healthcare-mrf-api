@@ -10,6 +10,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path, PurePath
 from random import choice
+from typing import NoReturn
 from urllib.parse import unquote, urlparse, urlsplit
 
 import aiohttp
@@ -29,11 +30,10 @@ from asyncpg.exceptions import (
 )
 from dateutil.parser import parse as parse_date
 from fastcrc import crc16, crc32
-from sqlalchemy import Index, and_, inspect
+from sqlalchemy import inspect
 from sqlalchemy.exc import SQLAlchemyError
 
 from db.connection import db, init_db
-from db.json_mixin import JSONOutputMixin
 
 HTTP_CHUNK_SIZE = 1024 * 1024
 PARALLEL_DOWNLOAD_THRESHOLD_BYTES = 100 * 1024 * 1024
@@ -236,7 +236,7 @@ async def _head_download_info(client: aiohttp.ClientSession, url: str) -> tuple[
                     total_str = content_range.rsplit("/", 1)[-1].strip()
                     if total_str.isdigit():
                         return int(total_str)
-        except aiohttp.ClientError, asyncio.TimeoutError:
+        except aiohttp.ClientError, TimeoutError:
             return None
         return None
 
@@ -263,7 +263,7 @@ async def _head_download_info(client: aiohttp.ClientSession, url: str) -> tuple[
                 if probed_total:
                     size_bytes = probed_total
             return size_bytes, supports_ranges
-    except aiohttp.ClientError, asyncio.TimeoutError:
+    except aiohttp.ClientError, TimeoutError:
         probed_total = await _probe_total_via_range()
         return probed_total, bool(probed_total)
 
@@ -400,7 +400,7 @@ async def _download_range(
             try:
                 await _download_range_once(context, start_byte, end_byte, attempt)
                 return
-            except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError) as err:
+            except (aiohttp.ClientError, TimeoutError, RuntimeError) as err:
                 last_error = err
                 if attempt >= PARALLEL_CHUNK_RETRIES:
                     break
@@ -434,23 +434,21 @@ async def _download_parallel_by_ranges(
         end = min(start + effective_range_size - 1, size_bytes - 1)
         ranges.append((start, end))
         start = end + 1
-    with open(filepath, "wb") as fp:
-        fp.truncate(size_bytes)
-    start_time = time.monotonic()
-    file_fd = os.open(filepath, os.O_RDWR)
-    context = _RangeDownloadContext(
-        client=client,
-        url=url,
-        file_fd=file_fd,
-        semaphore=asyncio.Semaphore(PARALLEL_DOWNLOAD_WORKERS),
-        progress_lock=asyncio.Lock(),
-        size_bytes=size_bytes,
-        request_timeout=request_timeout,
-        progress=_RangeDownloadProgress(0, start_time, start_time),
-    )
-
+    file_fd = os.open(filepath, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o666)
     is_complete = False
     try:
+        os.ftruncate(file_fd, size_bytes)
+        start_time = time.monotonic()
+        context = _RangeDownloadContext(
+            client=client,
+            url=url,
+            file_fd=file_fd,
+            semaphore=asyncio.Semaphore(PARALLEL_DOWNLOAD_WORKERS),
+            progress_lock=asyncio.Lock(),
+            size_bytes=size_bytes,
+            request_timeout=request_timeout,
+            progress=_RangeDownloadProgress(0, start_time, start_time),
+        )
         outcomes = await asyncio.gather(
             *(_download_range(context, range_start, range_end) for range_start, range_end in ranges),
             return_exceptions=True,
@@ -708,7 +706,7 @@ async def _download_full_stream(download: _StreamDownload) -> None:
                 download,
                 f"Error response {exc.status} while requesting {exc.request_info.real_url!r}.",
             )
-            raise Retry(defer=60)
+            raise Retry(defer=60) from exc
         await _stream_response_to_file(download, response, "wb+")
 
 
@@ -716,7 +714,7 @@ async def _raise_download_retry(
     download: _StreamDownload,
     console_message: str,
     log_message: str,
-) -> None:
+) -> NoReturn:
     print(console_message)
     await _log_download_error(download, log_message)
     raise Retry(defer=60)
@@ -735,7 +733,7 @@ async def _should_cache_remote_download(
         if not is_resume_complete:
             await _download_full_stream(download)
         return True
-    except (aiohttp.ClientError, asyncio.TimeoutError) as err:
+    except (aiohttp.ClientError, TimeoutError) as err:
         await _raise_download_retry(
             download,
             f"[retry] download_it_and_save request failed for {download.url}: {err!r}",
@@ -1013,315 +1011,362 @@ def order_dicts_by_fields(dict_list, key_fields):
         )
 
 
-async def push_objects(obj_list, cls, rewrite=False, _missing_table_attempt: int = 0, use_copy: bool = True):
-    """Persist objects in bounded batches with retry safeguards."""
-    if obj_list:
-        max_missing_table_retries = 5
+_MAX_MISSING_TABLE_RETRIES = 5
 
-        def _is_missing_table_error(err: BaseException) -> bool:
-            err_text = str(err).lower()
-            return "undefinedtable" in err_text or ("relation" in err_text and "does not exist" in err_text)
 
-        def _short_error(err: BaseException) -> str:
-            message = str(getattr(err, "orig", err)).replace("\n", " ").strip()
-            if len(message) > 240:
-                return f"{message[:240]}..."
-            return message
+def _is_missing_table_error(err: BaseException) -> bool:
+    err_text = str(err).lower()
+    return "undefinedtable" in err_text or ("relation" in err_text and "does not exist" in err_text)
 
-        def _is_deadlock_error(err: BaseException) -> bool:
-            err_text = str(getattr(err, "orig", err)).lower()
-            return "deadlock detected" in err_text or "deadlockdetected" in err_text
 
-        def _retryable_db_error_label(err: BaseException) -> str | None:
-            if _is_deadlock_error(err):
-                return "deadlock"
+def _short_db_error(err: BaseException) -> str:
+    message = str(getattr(err, "orig", err)).replace("\n", " ").strip()
+    if len(message) > 240:
+        return f"{message[:240]}..."
+    return message
 
-            checked_errors: list[BaseException] = []
-            pending_errors = [err]
-            while pending_errors:
-                current = pending_errors.pop(0)
-                if current is None or any(current is seen for seen in checked_errors):
-                    continue
-                checked_errors.append(current)
-                pending_errors.extend(
-                    candidate
-                    for candidate in (
-                        getattr(current, "orig", None),
-                        getattr(current, "__cause__", None),
-                        getattr(current, "__context__", None),
-                    )
-                    if candidate is not None
-                )
 
-            for current in checked_errors:
-                current_type = type(current).__name__.lower()
-                current_text = str(current).lower()
-                if "connectiondoesnotexisterror" in current_type:
-                    return "transient connection"
-                if "connection was closed in the middle of operation" in current_text:
-                    return "transient connection"
-                if "connectiondoesnotexisterror" in current_text:
-                    return "transient connection"
-            return None
+def _is_deadlock_error(err: BaseException) -> bool:
+    err_text = str(getattr(err, "orig", err)).lower()
+    return "deadlock detected" in err_text or "deadlockdetected" in err_text
 
-        async def _status_with_deadlock_retry(stmt):
-            try:
-                max_retries = max(int(os.getenv("HLTHPRT_DB_DEADLOCK_RETRIES", "20")), 0)
-            except ValueError:
-                max_retries = 20
-            attempt = 0
-            while True:
-                try:
-                    return await stmt.status()
-                except (SQLAlchemyError, InterfaceError, PostgresError) as err:
-                    retry_label = _retryable_db_error_label(err)
-                    if retry_label is None or attempt >= max_retries:
-                        raise
-                    attempt += 1
-                    delay = min(0.5 * (2 ** (attempt - 1)), 8.0)
-                    print(f"{retry_label} retry {attempt}/{max_retries} for {cls.__tablename__}: {_short_error(err)}")
-                    await asyncio.sleep(delay)
 
-        async def _retry_after_missing_table(err: BaseException):
-            if _missing_table_attempt >= max_missing_table_retries:
-                raise err
+def _retryable_db_error_label(err: BaseException) -> str | None:
+    if _is_deadlock_error(err):
+        return "deadlock"
 
-            print(
-                f"Table {cls.__tablename__} is missing, create/retry attempt "
-                f"{_missing_table_attempt + 1}/{max_missing_table_retries}: {_short_error(err)}"
+    checked_errors: list[BaseException] = []
+    pending_errors: list[BaseException] = [err]
+    while pending_errors:
+        current = pending_errors.pop(0)
+        if any(current is seen for seen in checked_errors):
+            continue
+        checked_errors.append(current)
+        pending_errors.extend(
+            candidate
+            for candidate in (
+                getattr(current, "orig", None),
+                getattr(current, "__cause__", None),
+                getattr(current, "__context__", None),
             )
-            try:
-                await db.create_table(cls.__table__, checkfirst=True)
-            except SQLAlchemyError as create_err:
-                create_err_text = str(create_err).lower()
-                is_concurrent_create_race = (
-                    "already exists" in create_err_text or "pg_type_typname_nsp_index" in create_err_text
-                )
-                if not (is_concurrent_create_race or _is_missing_table_error(create_err)):
-                    raise
-                print(f"Concurrent CREATE TABLE race detected for {cls.__tablename__}; retrying insert path.")
+            if candidate is not None
+        )
 
-            await asyncio.sleep(min(0.05 * (_missing_table_attempt + 1), 0.25))
-            return await push_objects(
-                obj_list,
-                cls,
-                rewrite=rewrite,
-                _missing_table_attempt=_missing_table_attempt + 1,
-                use_copy=use_copy,
-            )
+    for current in checked_errors:
+        current_type = type(current).__name__.lower()
+        current_text = str(current).lower()
+        if (
+            "connectiondoesnotexisterror" in current_type
+            or "connection was closed in the middle of operation" in current_text
+            or "connectiondoesnotexisterror" in current_text
+        ):
+            return "transient connection"
+    return None
 
-        def _conflict_targets():
-            if hasattr(cls, "__my_index_elements__") and cls.__my_index_elements__:
-                return list(cls.__my_index_elements__)
-            if hasattr(cls, "__my_initial_indexes__") and cls.__my_initial_indexes__:
-                for index in cls.__my_initial_indexes__:
-                    elements = index.get("index_elements")
-                    if elements:
-                        return list(elements)
-            primary_keys = [key.name for key in inspect(cls.__table__).primary_key]
-            return primary_keys or None
 
-        def _max_insert_parameters() -> int:
-            driver_limit = max(int(DRIVER_PARAM_LIMIT), 1)
-            requested = int(MAX_INSERT_PARAMETERS)
-            if requested <= 0:
-                return driver_limit
-            return max(1, min(requested, driver_limit))
-
-        def _table_schema_name():
-            schema_name = getattr(cls.__table__, "schema", None)
-            if schema_name is not None:
-                return schema_name
-            table_args = getattr(cls, "__table_args__", None)
-            if isinstance(table_args, dict):
-                return table_args.get("schema")
-            if isinstance(table_args, (tuple, list)):
-                return next(
-                    (arg["schema"] for arg in table_args if isinstance(arg, dict) and "schema" in arg),
-                    None,
-                )
-            return None
-
-        def _chunk_records(sequence):
-            chunk_size = ROWS_PER_INSERT or 1000
-            if sequence:
-                approx_columns = max(len(sequence[0]), 1)
-                params_limit = _max_insert_parameters()
-                max_rows_for_params = max(params_limit // approx_columns, 1)
-                chunk_size = min(chunk_size, max_rows_for_params)
-            for start in range(0, len(sequence), chunk_size):
-                yield sequence[start : start + chunk_size]
-
-        if rewrite:
-            rewrite_conflict_targets = _conflict_targets()
-            if rewrite_conflict_targets:
-                obj_list = deduplicate_dicts(obj_list, rewrite_conflict_targets)
-                obj_list = order_dicts_by_fields(obj_list, rewrite_conflict_targets)
-
-            if use_copy:
-                try:
-                    async with db.acquire() as conn:
-                        raw_conn = conn.raw_connection
-                        driver_conn = getattr(raw_conn, "driver_connection", raw_conn)
-                        copy_method = getattr(driver_conn, "copy_records_to_table", None)
-                        if copy_method is None:
-                            raise NotImplementedError("Active database driver does not expose copy_records_to_table")
-
-                        column_list = list(obj_list[0].keys())
-                        await copy_method(
-                            cls.__tablename__,
-                            schema_name=_table_schema_name(),
-                            columns=column_list,
-                            records=_iter_copy_records(obj_list, column_list),
-                        )
-                    return
-                except ValueError as exc:
-                    print(
-                        f"copy_records_to_table rejected {len(obj_list)} row(s) "
-                        f"for {cls.__tablename__}: {type(exc).__name__}"
-                    )
-                except (UndefinedTableError, SQLAlchemyError, InterfaceError) as err:
-                    if _is_missing_table_error(err):
-                        return await _retry_after_missing_table(err)
-                    print(f"copy_records_to_table fallback due to {_short_error(err)}")
-                except (
-                    UniqueViolationError,
-                    NotImplementedError,
-                    InvalidColumnReferenceError,
-                    CardinalityViolationError,
-                    TypeError,
-                ) as err:
-                    print(f"copy_records_to_table fallback due to {_short_error(err)}")
-
-            for chunk in _chunk_records(obj_list):
-                stmt = db.insert(cls.__table__).values(chunk)
-                if rewrite_conflict_targets:
-                    update_cols = [
-                        column.name
-                        for column in cls.__table__.c
-                        if column.name not in rewrite_conflict_targets and not column.primary_key
-                    ]
-                    set_dict = {col: getattr(stmt.excluded, col) for col in update_cols}
-                    if set_dict:
-                        stmt = stmt.on_conflict_do_update(
-                            index_elements=rewrite_conflict_targets,
-                            set_=set_dict,
-                        )
-                    else:
-                        stmt = stmt.on_conflict_do_nothing(index_elements=rewrite_conflict_targets)
-                try:
-                    await _status_with_deadlock_retry(stmt)
-                except (UndefinedTableError, SQLAlchemyError, InterfaceError) as err:
-                    if _is_missing_table_error(err):
-                        return await _retry_after_missing_table(err)
-                    raise
-            return
-
-        if len(obj_list) == 1 and not rewrite:
-            return await push_objects_slow(obj_list, cls)
-
-        # if hasattr(cls, "__my_initial_indexes__"):
-        #     for i in (cls.__my_initial_indexes__):
-        #         obj_list = deduplicate_dicts(obj_list, i.get("index_elements"))
-        # else:
-        #     obj_list = deduplicate_dicts(obj_list, cls.__my_index_elements__)
-
-        if not use_copy:
-            conflict_targets = getattr(cls, "__my_index_elements__", None)
-            if conflict_targets:
-                obj_list = order_dicts_by_fields(obj_list, conflict_targets)
-            for chunk in _chunk_records(obj_list):
-                stmt = db.insert(cls.__table__).values(chunk)
-                if conflict_targets:
-                    if rewrite:
-                        update_cols = [
-                            column.name
-                            for column in cls.__table__.c
-                            if column.name not in conflict_targets and not column.primary_key
-                        ]
-                        set_dict = {col: getattr(stmt.excluded, col) for col in update_cols}
-                        if set_dict:
-                            stmt = stmt.on_conflict_do_update(
-                                index_elements=conflict_targets,
-                                set_=set_dict,
-                            )
-                        else:
-                            stmt = stmt.on_conflict_do_nothing(index_elements=conflict_targets)
-                    else:
-                        stmt = stmt.on_conflict_do_nothing(index_elements=conflict_targets)
-                try:
-                    await _status_with_deadlock_retry(stmt)
-                except (UndefinedTableError, SQLAlchemyError, InterfaceError) as err:
-                    if _is_missing_table_error(err):
-                        return await _retry_after_missing_table(err)
-                    raise
-            return
-
+async def _status_with_deadlock_retry(stmt, table_name: str):
+    try:
+        max_retries = max(int(os.getenv("HLTHPRT_DB_DEADLOCK_RETRIES", "20")), 0)
+    except ValueError:
+        max_retries = 20
+    attempt = 0
+    while True:
         try:
-            # raise UniqueViolationError
-            async with db.acquire() as conn:
-                raw_conn = conn.raw_connection
-                driver_conn = getattr(raw_conn, "driver_connection", raw_conn)
-                copy_method = getattr(driver_conn, "copy_records_to_table", None)
-                if copy_method is None:
-                    raise NotImplementedError("Active database driver does not expose copy_records_to_table")
+            return await stmt.status()
+        except (SQLAlchemyError, InterfaceError, PostgresError) as err:
+            retry_label = _retryable_db_error_label(err)
+            if retry_label is None or attempt >= max_retries:
+                raise
+            attempt += 1
+            delay = min(0.5 * (2 ** (attempt - 1)), 8.0)
+            print(f"{retry_label} retry {attempt}/{max_retries} for {table_name}: {_short_db_error(err)}")
+            await asyncio.sleep(delay)
 
-                column_list = list(obj_list[0].keys())
-                await copy_method(
-                    cls.__tablename__,
-                    schema_name=_table_schema_name(),
-                    columns=column_list,
-                    records=_iter_copy_records(obj_list, column_list),
-                )
+
+async def _retry_after_missing_table(
+    entries,
+    model_cls,
+    err: BaseException,
+    *,
+    rewrite: bool,
+    missing_table_attempt: int,
+    use_copy: bool,
+):
+    if missing_table_attempt >= _MAX_MISSING_TABLE_RETRIES:
+        raise err
+
+    print(
+        f"Table {model_cls.__tablename__} is missing, create/retry attempt "
+        f"{missing_table_attempt + 1}/{_MAX_MISSING_TABLE_RETRIES}: {_short_db_error(err)}"
+    )
+    try:
+        await db.create_table(model_cls.__table__, checkfirst=True)
+    except SQLAlchemyError as create_err:
+        create_err_text = str(create_err).lower()
+        is_concurrent_create_race = (
+            "already exists" in create_err_text or "pg_type_typname_nsp_index" in create_err_text
+        )
+        if not (is_concurrent_create_race or _is_missing_table_error(create_err)):
+            raise
+        print(f"Concurrent CREATE TABLE race detected for {model_cls.__tablename__}; retrying insert path.")
+
+    await asyncio.sleep(min(0.05 * (missing_table_attempt + 1), 0.25))
+    return await push_objects(
+        entries,
+        model_cls,
+        rewrite=rewrite,
+        _missing_table_attempt=missing_table_attempt + 1,
+        use_copy=use_copy,
+    )
+
+
+def _push_conflict_targets(model_cls):
+    if hasattr(model_cls, "__my_index_elements__") and model_cls.__my_index_elements__:
+        return list(model_cls.__my_index_elements__)
+    if hasattr(model_cls, "__my_initial_indexes__") and model_cls.__my_initial_indexes__:
+        for index in model_cls.__my_initial_indexes__:
+            elements = index.get("index_elements")
+            if elements:
+                return list(elements)
+    primary_keys = [key.name for key in inspect(model_cls.__table__).primary_key]
+    return primary_keys or None
+
+
+def _max_insert_parameters() -> int:
+    driver_limit = max(int(DRIVER_PARAM_LIMIT), 1)
+    requested = int(MAX_INSERT_PARAMETERS)
+    if requested <= 0:
+        return driver_limit
+    return max(1, min(requested, driver_limit))
+
+
+def _table_schema_name(model_cls):
+    schema_name = getattr(model_cls.__table__, "schema", None)
+    if schema_name is not None:
+        return schema_name
+    table_args = getattr(model_cls, "__table_args__", None)
+    if isinstance(table_args, dict):
+        return table_args.get("schema")
+    if isinstance(table_args, (tuple, list)):
+        return next(
+            (arg["schema"] for arg in table_args if isinstance(arg, dict) and "schema" in arg),
+            None,
+        )
+    return None
+
+
+def _chunk_push_records(entries):
+    chunk_size = ROWS_PER_INSERT or 1000
+    if entries:
+        approx_columns = max(len(entries[0]), 1)
+        params_limit = _max_insert_parameters()
+        max_rows_for_params = max(params_limit // approx_columns, 1)
+        chunk_size = min(chunk_size, max_rows_for_params)
+    for start in range(0, len(entries), chunk_size):
+        yield entries[start : start + chunk_size]
+
+
+def _build_upsert_statement(model_cls, chunk, conflict_targets, *, should_update: bool):
+    stmt = db.insert(model_cls.__table__).values(chunk)
+    if not conflict_targets:
+        return stmt
+    if not should_update:
+        return stmt.on_conflict_do_nothing(index_elements=conflict_targets)
+    update_cols = [
+        column.name
+        for column in model_cls.__table__.c
+        if column.name not in conflict_targets and not column.primary_key
+    ]
+    set_by_col = {col: getattr(stmt.excluded, col) for col in update_cols}
+    if set_by_col:
+        return stmt.on_conflict_do_update(index_elements=conflict_targets, set_=set_by_col)
+    return stmt.on_conflict_do_nothing(index_elements=conflict_targets)
+
+
+async def _copy_entries_to_table(entries, model_cls) -> None:
+    async with db.acquire() as conn:
+        raw_conn = conn.raw_connection
+        driver_conn = getattr(raw_conn, "driver_connection", raw_conn)
+        copy_method = getattr(driver_conn, "copy_records_to_table", None)
+        if copy_method is None:
+            raise NotImplementedError("Active database driver does not expose copy_records_to_table")
+        column_list = list(entries[0].keys())
+        await copy_method(
+            model_cls.__tablename__,
+            schema_name=_table_schema_name(model_cls),
+            columns=column_list,
+            records=_iter_copy_records(entries, column_list),
+        )
+
+
+async def _push_rewrite_objects(entries, model_cls, *, missing_table_attempt: int, use_copy: bool):
+    conflict_targets = _push_conflict_targets(model_cls)
+    prepared_entries = entries
+    if conflict_targets:
+        prepared_entries = order_dicts_by_fields(deduplicate_dicts(entries, conflict_targets), conflict_targets)
+
+    if use_copy:
+        try:
+            await _copy_entries_to_table(prepared_entries, model_cls)
+            return None
         except ValueError as exc:
             print(
-                f"copy_records_to_table rejected {len(obj_list)} row(s) for {cls.__tablename__}: {type(exc).__name__}"
+                f"copy_records_to_table rejected {len(prepared_entries)} row(s) "
+                f"for {model_cls.__tablename__}: {type(exc).__name__}"
             )
-        except UndefinedTableError as err:
-            return await _retry_after_missing_table(err)
+        except (UndefinedTableError, SQLAlchemyError, InterfaceError) as err:
+            if _is_missing_table_error(err):
+                return await _retry_after_missing_table(
+                    prepared_entries,
+                    model_cls,
+                    err,
+                    rewrite=True,
+                    missing_table_attempt=missing_table_attempt,
+                    use_copy=use_copy,
+                )
+            print(f"copy_records_to_table fallback due to {_short_db_error(err)}")
         except (
             UniqueViolationError,
             NotImplementedError,
             InvalidColumnReferenceError,
             CardinalityViolationError,
-            InterfaceError,
             TypeError,
         ) as err:
-            print(f"copy_records_to_table fallback due to {_short_error(err)}")
+            print(f"copy_records_to_table fallback due to {_short_db_error(err)}")
 
-            conflict_targets = getattr(cls, "__my_index_elements__", None)
-            if conflict_targets:
-                obj_list = order_dicts_by_fields(obj_list, conflict_targets)
-            for chunk in _chunk_records(obj_list):
-                stmt = db.insert(cls.__table__).values(chunk)
-                if conflict_targets:
-                    stmt = stmt.on_conflict_do_nothing(index_elements=conflict_targets)
-                try:
-                    await _status_with_deadlock_retry(stmt)
-                except (SQLAlchemyError, InterfaceError) as chunk_err:
-                    if _is_missing_table_error(chunk_err):
-                        return await _retry_after_missing_table(chunk_err)
-                    print(f"Batch insert failed ({chunk_err}); retrying one-by-one")
-                    for record_by_field in chunk:
-                        try:
-                            single_stmt = db.insert(cls.__table__).values(record_by_field)
-                            if conflict_targets:
-                                single_stmt = single_stmt.on_conflict_do_nothing(index_elements=conflict_targets)
-                            await _status_with_deadlock_retry(single_stmt)
-                        except (
-                            SQLAlchemyError,
-                            UniqueViolationError,
-                            InterfaceError,
-                        ) as single_err:
-                            if _is_missing_table_error(single_err):
-                                return await _retry_after_missing_table(single_err)
-                            print(single_err)
-            return
+    for chunk in _chunk_push_records(prepared_entries):
+        stmt = _build_upsert_statement(model_cls, chunk, conflict_targets, should_update=True)
+        try:
+            await _status_with_deadlock_retry(stmt, model_cls.__tablename__)
+        except (UndefinedTableError, SQLAlchemyError, InterfaceError) as err:
+            if _is_missing_table_error(err):
+                return await _retry_after_missing_table(
+                    prepared_entries,
+                    model_cls,
+                    err,
+                    rewrite=True,
+                    missing_table_attempt=missing_table_attempt,
+                    use_copy=use_copy,
+                )
+            raise
+    return None
 
 
-import logging
+async def _insert_chunk_row_by_row(chunk, model_cls, conflict_targets) -> BaseException | None:
+    for entry_by_field in chunk:
+        try:
+            single_stmt = _build_upsert_statement(model_cls, entry_by_field, conflict_targets, should_update=False)
+            await _status_with_deadlock_retry(single_stmt, model_cls.__tablename__)
+        except (SQLAlchemyError, UniqueViolationError, InterfaceError) as single_err:
+            if _is_missing_table_error(single_err):
+                return single_err
+            print(single_err)
+    return None
 
-from sqlalchemy import or_
+
+async def _insert_plain_chunks(
+    entries,
+    model_cls,
+    *,
+    missing_table_attempt: int,
+    use_copy: bool,
+    should_retry_rows: bool,
+):
+    conflict_targets = getattr(model_cls, "__my_index_elements__", None)
+    ordered_entries = order_dicts_by_fields(entries, conflict_targets) if conflict_targets else entries
+    for chunk in _chunk_push_records(ordered_entries):
+        stmt = _build_upsert_statement(model_cls, chunk, conflict_targets, should_update=False)
+        try:
+            await _status_with_deadlock_retry(stmt, model_cls.__tablename__)
+        except (UndefinedTableError, SQLAlchemyError, InterfaceError) as chunk_err:
+            if should_retry_rows and isinstance(chunk_err, UndefinedTableError):
+                raise
+            if _is_missing_table_error(chunk_err):
+                return await _retry_after_missing_table(
+                    ordered_entries,
+                    model_cls,
+                    chunk_err,
+                    rewrite=False,
+                    missing_table_attempt=missing_table_attempt,
+                    use_copy=use_copy,
+                )
+            if not should_retry_rows:
+                raise
+            print(f"Batch insert failed ({chunk_err}); retrying one-by-one")
+            missing_err = await _insert_chunk_row_by_row(chunk, model_cls, conflict_targets)
+            if missing_err is not None:
+                return await _retry_after_missing_table(
+                    ordered_entries,
+                    model_cls,
+                    missing_err,
+                    rewrite=False,
+                    missing_table_attempt=missing_table_attempt,
+                    use_copy=use_copy,
+                )
+    return None
+
+
+async def _push_plain_copy_objects(entries, model_cls, *, missing_table_attempt: int):
+    try:
+        await _copy_entries_to_table(entries, model_cls)
+    except ValueError as exc:
+        print(
+            f"copy_records_to_table rejected {len(entries)} row(s) for {model_cls.__tablename__}: {type(exc).__name__}"
+        )
+    except UndefinedTableError as err:
+        return await _retry_after_missing_table(
+            entries,
+            model_cls,
+            err,
+            rewrite=False,
+            missing_table_attempt=missing_table_attempt,
+            use_copy=True,
+        )
+    except (
+        UniqueViolationError,
+        NotImplementedError,
+        InvalidColumnReferenceError,
+        CardinalityViolationError,
+        InterfaceError,
+        TypeError,
+    ) as err:
+        print(f"copy_records_to_table fallback due to {_short_db_error(err)}")
+        return await _insert_plain_chunks(
+            entries,
+            model_cls,
+            missing_table_attempt=missing_table_attempt,
+            use_copy=True,
+            should_retry_rows=True,
+        )
+    return None
+
+
+async def push_objects(obj_list, cls, rewrite=False, _missing_table_attempt: int = 0, use_copy: bool = True):
+    """Persist objects in bounded batches with retry safeguards."""
+    if not obj_list:
+        return None
+    if rewrite:
+        return await _push_rewrite_objects(
+            obj_list,
+            cls,
+            missing_table_attempt=_missing_table_attempt,
+            use_copy=use_copy,
+        )
+    if len(obj_list) == 1:
+        return await push_objects_slow(obj_list, cls)
+    if not use_copy:
+        return await _insert_plain_chunks(
+            obj_list,
+            cls,
+            missing_table_attempt=_missing_table_attempt,
+            use_copy=False,
+            should_retry_rows=False,
+        )
+    return await _push_plain_copy_objects(
+        obj_list,
+        cls,
+        missing_table_attempt=_missing_table_attempt,
+    )
 
 
 def _parse_datetime_text(datetime_text: str):
@@ -1356,13 +1401,12 @@ def _coerce_datetime(raw_datetime):
 
 def print_time_info(start):
     """Print elapsed import time from a supported timestamp."""
-    now = datetime.datetime.utcnow()
+    now = datetime.datetime.now(datetime.UTC)
     start_dt = _coerce_datetime(start)
     if start_dt is None:
         print("Import timing unavailable (start timestamp missing).")
         return
 
-    now = now.replace(tzinfo=pytz.utc)
     if start_dt.tzinfo is None:
         start_dt = start_dt.replace(tzinfo=pytz.utc)
     delta = now - start_dt
