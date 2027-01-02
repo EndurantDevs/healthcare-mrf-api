@@ -112,7 +112,13 @@ async def test_exchange_checks_columns_and_native_permissions_before_any_edge_wr
     assert [call.args for call in freeze.await_args_list] == [
         (session, "tiger", name) for name in tiger.TABLES[: freeze.await_count]
     ]
-    assert not any("relowner" in sql or "filenode" in sql for sql, _parameters in calls)
+    assert not any(
+        token in sql
+        for sql, _parameters in calls
+        for token in ("relowner", "filenode", "relrowsecurity", "relforcerowsecurity")
+    )
+    if failure not in {"permission"}:
+        assert any("pg_inherits" in sql for sql, _parameters in calls)
     locks = [
         str(call.args[0]) for call in session.execute.await_args_list if str(call.args[0]).startswith("LOCK TABLE")
     ]
@@ -148,3 +154,39 @@ def test_finite_query_rejects_order_duplicates_physical_payload_and_unclosed_nam
     )
     with pytest.raises(archive.ReferenceFamilyArchiveError):
         archive._frozen_source_query((("zip_state", relations), ("zcta5", (("tiger", "zcta5"),))), model)
+
+
+def test_parent_shape_sql_keeps_extension_and_inheritance_topology():
+    sql = tiger.PARENT_SHAPE_SQL
+    for required in (
+        "c.relkind='r'",
+        "c.relpersistence='p'",
+        "NOT c.relispartition",
+        "pg_inherits",
+        "pg_constraint",
+        "postgis_tiger_geocoder",
+    ):
+        assert required in sql
+    for removed in ("relrowsecurity", "relforcerowsecurity", "pg_trigger", "pg_rewrite"):
+        assert removed not in sql
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", [None, "catalog", "populated"])
+async def test_require_tiger_snapshot_parents_rejects_shape_and_nonempty_root(monkeypatch, fault):
+    scalars = iter([fault != "catalog", fault == "populated", False])
+    session = SimpleNamespace(
+        in_transaction=lambda: True,
+        execute=AsyncMock(),
+        scalar=AsyncMock(side_effect=lambda *_args, **_kwargs: next(scalars)),
+    )
+    seq_check = AsyncMock()
+    monkeypatch.setattr(tiger, "_require_tiger_parent_sequence", seq_check)
+    if fault:
+        expected = "parent catalog differs" if fault == "catalog" else "parent contains data"
+        with pytest.raises(archive.ReferenceFamilyArchiveError, match=expected):
+            await tiger.require_tiger_snapshot_parents(session)
+    else:
+        parents = await tiger.require_tiger_snapshot_parents(session)
+        assert parents["parents"] == [["tiger", "zcta5"], ["tiger", "zip_state"]]
+        seq_check.assert_awaited_once_with(session)

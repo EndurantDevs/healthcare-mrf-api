@@ -374,13 +374,12 @@ async def _restore_projection_access(session, schema, temporary_name, live_oid):
 
 
 async def _live_projection_security(session, live_oid):
-    """Reject live security features that the metadata-only cutover cannot copy."""
+    """Read the incumbent owner and reject column grants that table-ACL replay cannot copy."""
     security = (
         (
             await session.execute(
                 text(
-                    "SELECT c.relowner,c.relrowsecurity,c.relforcerowsecurity,"
-                    "(SELECT count(*) FROM pg_trigger t WHERE t.tgrelid=c.oid AND NOT t.tgisinternal) AS triggers,"
+                    "SELECT c.relowner,"
                     "(SELECT count(*) FROM pg_attribute a WHERE a.attrelid=c.oid AND a.attacl IS NOT NULL) AS column_grants "
                     "FROM pg_class c WHERE c.oid=:oid"
                 ),
@@ -391,10 +390,7 @@ async def _live_projection_security(session, live_oid):
         .one()
     )
     require(
-        not security["relrowsecurity"]
-        and not security["relforcerowsecurity"]
-        and security["triggers"] == 0
-        and security["column_grants"] == 0,
+        security["column_grants"] == 0,
         "Florida live projection security cannot be copied",
     )
     return security
